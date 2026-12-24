@@ -4,3 +4,10 @@
 node_modules/
 coverage/
 dist/
+
+# Private Worker configuration
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+.wrangler/

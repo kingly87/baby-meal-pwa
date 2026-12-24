@@ -451,3 +451,34 @@ export function generateDiaryDraft(facts, { style = 'parent' } = {}) {
   const name = text(facts.babyName) || '宝宝';
   return { title: titleFor(events, style, name), body: writeStory(events, comparisons, hasConflictingSleep, style, name, facts.date, facts), style };
 }
+
+// AI receives only vetted public evidence, no identities, dates, health or notes.
+export function buildAiDiaryPayload(facts, {style='parent'}={}) {
+  if (!facts || !Array.isArray(facts.entries) || !STYLES.has(style)) throw new TypeError('日记数据无效');
+  assertDate(facts.date);
+  const context=facts.storyContext?.version===1&&Array.isArray(facts.storyContext.events)?facts.storyContext:null;
+  const {events,hasConflictingSleep}=storyEvents(facts,context);
+  const comparisons=comparisonFor(events,Array.isArray(context?.comparisons)?context.comparisons:[],facts.date,hasConflictingSleep,facts);
+  const hhmm=t=>t?pad(t.getHours())+':'+pad(t.getMinutes()):'';
+  const lines=[];
+  for (const event of events) {
+    const time=hhmm(event.time);let fact='';
+    if(event.kind==='milk'||event.kind==='water') fact=(event.kind==='milk'?'喝奶':'喝水')+' '+event.amount+'ml';
+    else if(event.kind==='sleepStart') fact='开始'+event.sleepType;
+    else if(event.kind==='sleepEnd') {
+      fact=event.sleepType+'结束，时长'+duration(event.minutes);
+      if(event.start&&localDate(event.start)===yesterday(facts.date)) fact+='；昨天'+hhmm(event.start)+'开始';
+    } else if(event.kind==='legacySleep') fact=event.sleepType+'记录时长'+duration(event.minutes)+'，没有可靠起止时间';
+    else if(event.kind==='meal') {
+      fact='实际餐食：'+(event.slot?event.slot+' ':'')+event.food.slice(0,100);
+      if(event.portion&&/^\s*\d+(?:\.\d+)?\s*(?:g|ml|克|毫升|份|碗|勺)\s*$/iu.test(event.portion))fact+='，记录份量'+event.portion.trim();
+    } else if(event.kind==='task') fact='家长标记事项完成：'+event.taskName+'（仅为勾选，不代表实际摄入或睡眠）';
+    else if(event.kind==='new-food') fact='首次尝试食物：'+event.food.slice(0,100);
+    if(!fact)continue;
+    if(comparisons.has(event))fact+='；'+comparisons.get(event);
+    lines.push((time?time+' ':'')+fact);
+  }
+  if(!lines.length)throw new Error('暂无适合发送给 AI 的记录，可继续手写或使用本地模板。');
+  if(lines.length>60||lines.join('\n').length>5000)throw new Error('当天记录过多，请使用本地模板或稍后再试。');
+  return {style,lines};
+}
