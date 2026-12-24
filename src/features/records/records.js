@@ -24,20 +24,49 @@ export async function persistCountRecord(repository, input, createId, now = () =
   return record;
 }
 
+// Strict local/ISO time parsing prevents impossible calendar dates and DST gaps
+// from silently rolling into a different hour or day.
+export function parseDailyRecordTime(value){
+  if(typeof value!=='string')throw new Error('请输入有效的发生日期和时间');
+  const match=/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|([+-])(\d{2}):(\d{2}))?$/.exec(value);
+  if(!match)throw new Error('请输入有效的发生日期和时间');
+  const [,ys,ms,ds,hs,mins,ss='0',fraction='',zone,,offsetHours,offsetMinutes]=match;
+  const [year,month,day,hour,minute,second]=[ys,ms,ds,hs,mins,ss].map(Number),millisecond=Number((fraction+'000').slice(0,3));
+  const invalid=()=>{throw new Error('请输入有效的发生日期和时间')};
+  if(year<1||month<1||month>12||day<1||hour>23||minute>59||second>59||(offsetHours!==undefined&&(Number(offsetHours)>23||Number(offsetMinutes)>59)))invalid();
+  const calendar=new Date(0);calendar.setUTCFullYear(year,month-1,day);calendar.setUTCHours(hour,minute,second,millisecond);
+  if(calendar.getUTCFullYear()!==year||calendar.getUTCMonth()!==month-1||calendar.getUTCDate()!==day)invalid();
+  if(zone){const parsed=new Date(value);if(!Number.isFinite(parsed.getTime()))invalid();return parsed}
+  const local=new Date(0);local.setFullYear(year,month-1,day);local.setHours(hour,minute,second,millisecond);
+  if(local.getFullYear()!==year||local.getMonth()!==month-1||local.getDate()!==day||local.getHours()!==hour||local.getMinutes()!==minute||local.getSeconds()!==second)invalid();
+  return local;
+}
+
 export async function updateDailyRecord(repository, patch, now = () => new Date()) {
-  const item=await repository.get('dailyRecords',patch.id);
-  if(!item)throw new Error('找不到记录');
-  const countType=['stool','urine'].includes(item.type);
-  const value=Number(patch.value);
-  if(!Number.isFinite(value))throw new Error('请输入有效数值');
-  if(countType&&(!Number.isInteger(value)||value<=0))throw new Error('记录次数必须为正整数');
-  if(!countType&&value<0)throw new Error('记录数值不能为负数');
-  const occurredDate=new Date(patch.occurredAt===undefined?item.occurredAt:patch.occurredAt);
-  if(Number.isNaN(occurredDate.getTime()))throw new Error('记录时间无效');
-  const occurredAt=occurredDate.toISOString();
-  const updated={...item,value,occurredAt,note:String(patch.note??item.note??'').trim(),updatedAt:now().toISOString()};
-  await repository.put('dailyRecords',updated);
-  return updated;
+  const stores=patch.expectedActiveBabyId===undefined?['dailyRecords']:['dailyRecords','appSettings'];
+  return repository.transaction(stores,async tx=>{
+    const item=await tx.get('dailyRecords',patch.id);
+    if(!item)throw new Error('找不到记录');
+    if(patch.babyId!==undefined&&item.babyId!==patch.babyId)throw new Error('这条记录不属于当前宝宝');
+    if(patch.expectedActiveBabyId!==undefined){
+      const settings=await tx.get('appSettings','global');
+      if(settings?.activeBabyId&&settings.activeBabyId!==patch.expectedActiveBabyId)throw new Error('当前宝宝已切换，请重新打开记录');
+    }
+    const countType=['stool','urine'].includes(item.type);
+    const value=Number(patch.value);
+    if(patch.value==null||String(patch.value).trim()===''||!Number.isFinite(value))throw new Error('请输入有效数值');
+    if(countType&&(!Number.isInteger(value)||value<=0))throw new Error('记录次数必须为正整数');
+    if(!countType&&value<0)throw new Error('记录数值不能为负数');
+    const currentTime=now();
+    if(!(currentTime instanceof Date)||!Number.isFinite(currentTime.getTime()))throw new Error('当前时间无效');
+    const occurredDate=parseDailyRecordTime(patch.occurredAt===undefined?item.occurredAt:patch.occurredAt);
+    if(occurredDate.getTime()>currentTime.getTime())throw new Error('发生时间不能晚于当前时间');
+    // Unchanged minute input retains the source's exact time including seconds.
+    const occurredAt=patch.occurredAt===undefined?item.occurredAt:occurredDate.toISOString();
+    const updated={...item,value,occurredAt,note:String(patch.note??item.note??'').trim(),updatedAt:currentTime.toISOString()};
+    await tx.put('dailyRecords',updated);
+    return updated;
+  });
 }
 
 export function updateById(records, id, patch) { let found=false; const result=records.map(item=>item.id===id?(found=true,{...item,...patch,id:item.id,updatedAt:new Date().toISOString()}):{...item}); if(!found)throw new Error('找不到记录'); return result; }

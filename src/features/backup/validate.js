@@ -1,4 +1,5 @@
 import { SCHEMA_VERSION, STORE_NAMES } from '../../core/schema.js';
+import { isDiaryRecord } from '../diary/repository.js';
 
 const ISO_TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-](\d{2}):(\d{2}))$/;
 
@@ -66,8 +67,9 @@ export function parseAndValidateBackup(text) {
   try { value=typeof text==='string'?JSON.parse(text):structuredClone(text); }
   catch { throw new Error('备份文件无法解析'); }
   if(value?.app!=='baby-growth-assistant') throw new Error('不是宝宝成长助手备份');
-  if(value.schemaVersion!==SCHEMA_VERSION) throw new Error('不支持的备份版本');
+  if(value.schemaVersion!==1&&value.schemaVersion!==SCHEMA_VERSION) throw new Error('不支持的备份版本');
   if(!value.data||typeof value.data!=='object') throw new Error('备份缺少数据内容');
+  if((value.schemaVersion===SCHEMA_VERSION&&!Array.isArray(value.data.growthDiaries))||(value.schemaVersion===1&&Object.hasOwn(value.data,'growthDiaries')&&(!Array.isArray(value.data.growthDiaries)||value.data.growthDiaries.length))) throw new Error('growthDiaries 数据格式无效');
   const data={};
   for(const store of STORE_NAMES) {
     const records=value.data[store]||[];
@@ -102,5 +104,6 @@ export function parseAndValidateBackup(text) {
   for(const item of data.reminders)if(typeof item.title!=='string'||!day(item.dueDate)||item.completedAt&&!date(item.completedAt))fail('reminders');
   for(const item of data.foodPreferences)if(!Array.isArray(item.excluded)||!Array.isArray(item.disliked)||!Array.isArray(item.favorites)||item.excluded.some(value=>typeof value!=='string')||item.disliked.some(value=>typeof value!=='string'))fail('foodPreferences');
   for(const item of data.appSettings)if(item.activeBabyId&&!babyIds.has(item.activeBabyId)||item.notifiedTaskIds!=null&&(!Array.isArray(item.notifiedTaskIds)||item.notifiedTaskIds.some(value=>typeof value!=='string'))||item.notificationsEnabled!=null&&typeof item.notificationsEnabled!=='boolean')fail('appSettings');
-  return {app:value.app,schemaVersion:SCHEMA_VERSION,exportedAt:value.exportedAt||null,data};
+  for(const item of data.growthDiaries)if(!isDiaryRecord(item))fail('growthDiaries');
+  return {app:value.app,schemaVersion:value.schemaVersion,exportedAt:value.exportedAt||null,data};
 }

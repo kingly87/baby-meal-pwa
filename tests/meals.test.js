@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { toggleRecipeFavorite, toggleRecipeDislike, persistRecipePreference } from '../src/features/meals/preferences.js';
-import { recipes } from '../data/recipes.js';
-import { safeCandidates, generateWeek, replaceMeal } from '../src/features/meals/planner.js';
+import { legacyRecipes as recipes } from '../data/recipes.js';
+import { safeCandidates, generateWeek, replaceMeal, recipeDisplayIdentity, recipeDishIdentity, recipeStapleFamily, menuMealTypesForStage } from '../src/features/meals/planner.js';
 import { buildShoppingList } from '../src/features/meals/shopping.js';
 
 test('excluded foods and stage are hard constraints', () => {
@@ -380,4 +380,173 @@ test('favorite and dislike interactions persist using the V2 string catalog id',
   assert.equal(typeof writes[0].value.favorites[0],'string');
   assert.deepEqual(writes[1].value.disliked,[recipe.vegetable]);
   assert.deepEqual(toggleRecipeDislike({disliked:[]},String(recipe.id),recipes).disliked,[recipe.vegetable]);
+});
+
+const varietyRecipe=(id,name,protein,vegetable,staple,extra={})=>({
+  id,name,stage:'stage4',group:protein,protein,vegetable,staple,texture:staple,
+  ingredients:[protein+' 10g',vegetable+' 15g',staple+' 20g'],...extra
+});
+const varietyOptions=(overrides={})=>{
+  let n=0;
+  return {babyId:'synthetic',stage:'stage4',startDate:'2026-12-25',mealTypes:['lunch'],
+    random:()=>0,createId:()=>String(++n),...overrides};
+};
+const allWeekMeals=week=>week.days.flatMap(day=>day.meals);
+
+test('display identity removes generated variant labels; actual identity ignores portions and optional fruit but not real dish form',()=>{
+  const first=varietyRecipe(1,'鸡肉土豆软饭','鸡肉','土豆','软饭',{ingredients:['鸡肉 10g','土豆 15g','软饭 20g','苹果 可作为当日水果搭配']});
+  const duplicate=varietyRecipe(2,'鸡肉土豆软饭·搭配2','鸡肉','土豆','软饭',{ingredients:['鸡肉 15g','土豆 20g','软饭 30g','梨 可作为当日水果搭配']});
+  const alias={...duplicate,id:3,name:'软饭配鸡肉土豆'};
+  const other={...first,id:4,vegetable:'南瓜'};
+  assert.equal(recipeDisplayIdentity(first),recipeDisplayIdentity(duplicate));
+  assert.equal(recipeDishIdentity(first),recipeDishIdentity(alias));
+  assert.notEqual(recipeDishIdentity(first),recipeDishIdentity(other));
+  assert.equal(recipeStapleFamily({staple:'软烂炖饭'}),recipeStapleFamily({staple:'宝宝盖饭'}));
+  assert.notEqual(recipeStapleFamily({staple:'软烂炖饭'}),recipeStapleFamily({staple:'软面条'}));
+  const legacy={name:'A',ingredients:['鸡肉 10g','土豆 15g','熟软米饭 20g','梨 可作为当日水果搭配'],texture:'软饭'};
+  const legacyAlias={name:'B',ingredients:['熟软米饭 30g','苹果 可作为当日水果搭配','鸡肉 12g','土豆 20g'],texture:'软饭'};
+  assert.equal(recipeDishIdentity(legacy),recipeDishIdentity(legacyAlias));
+});
+
+test('same title with different ingredients stays eligible until safety and slot filters have been applied',()=>{
+  const excluded=varietyRecipe(1,'同名软饭','鸡肉','土豆','软饭',{ingredients:['牛肉 5g'],mealSlots:['早餐']});
+  const wrongStage=varietyRecipe(2,'同名软饭·搭配2','鸡肉','南瓜','软饭',{stage:'stage3',mealSlots:['早餐']});
+  const wrongSlot=varietyRecipe(3,'同名软饭·搭配3','鸡肉','胡萝卜','软饭',{mealSlots:['晚餐']});
+  const allergen=varietyRecipe(4,'同名软饭·搭配4','鸡肉','西兰花','软饭',{mealSlots:['早餐'],allergens:['小麦']});
+  const safe=varietyRecipe(5,'同名软饭·搭配5','鸡肉','莴笋','软饭',{mealSlots:['早餐'],allergens:[]});
+  const catalog=[excluded,wrongStage,wrongSlot,allergen,safe];
+  assert.ok(safeCandidates(catalog,{stage:'stage4',excluded:['牛肉','小麦']}).every(item=>![1,2,4].includes(item.id)));
+  const week=generateWeek(catalog,varietyOptions({mealTypes:['breakfast'],excluded:['牛肉','小麦']}));
+  assert.ok(allWeekMeals(week).every(meal=>meal.recipeId===5));
+  assert.ok(week.relaxedRules.some(rule=>rule.includes('菜式重复')));
+});
+
+test('distinct dishes are selected before same-name and same-core aliases even when weights prefer duplicates',()=>{
+  const first=varietyRecipe(1,'鸡肉土豆软饭','鸡肉','土豆','软饭');
+  const sameName=varietyRecipe(2,'鸡肉土豆软饭·搭配2','鸡肉','南瓜','软饭');
+  const sameDish={...first,id:3,name:'土豆鸡肉饭'};
+  const fresh=Array.from({length:7},(_,i)=>varietyRecipe(10+i,'新菜'+i,'protein'+i,'vegetable'+i,'staple'+i));
+  const catalog=[first,sameName,sameDish,...fresh];
+  const week=generateWeek(catalog,varietyOptions({favorites:[1,2,3]}));
+  const meals=allWeekMeals(week).map(meal=>catalog.find(item=>item.id===meal.recipeId));
+  assert.equal(new Set(meals.map(recipeDisplayIdentity)).size,7);
+  assert.equal(new Set(meals.map(recipeDishIdentity)).size,7);
+  assert.ok(!week.relaxedRules.some(rule=>rule.includes('菜式重复')));
+});
+
+test('raw duplicate rows do not gain extra lottery probability and safe preferred variants retain original IDs',()=>{
+  const duplicateRows=Array.from({length:12},(_,i)=>varietyRecipe(i+1,'重复菜'+(i?'·搭配'+(i+1):''),'鸡肉','土豆','软饭',{fruit:String(i)}));
+  const other=varietyRecipe(99,'不同菜','猪肉','南瓜','软面条');
+  const catalog=[...duplicateRows,other];
+  // Equal weights for two identities: .75 should land on the second dish,
+  // not on one of twelve near-identical rows as the old algorithm did.
+  const week=generateWeek(catalog,varietyOptions({random:()=>.75}));
+  assert.equal(week.days[0].meals[0].recipeId,99);
+  const favorite=generateWeek(catalog,varietyOptions({favorites:[12],random:()=>0}));
+  assert.equal(favorite.days[0].meals[0].recipeId,12);
+  const dislikeCatalog=[
+    varietyRecipe(1,'同名菜','鸡肉','土豆','软饭'),
+    varietyRecipe(2,'同名菜·搭配2','鸡肉','南瓜','软饭'),
+  ];
+  const dislikedPlan=generateWeek(dislikeCatalog,varietyOptions({disliked:['土豆'],random:()=>0}));
+  assert.equal(dislikedPlan.days[0].meals[0].recipeId,2);
+});
+
+test('lookahead reserves scarce breakfast identities instead of consuming them during other slots',()=>{
+  const shared=Array.from({length:7},(_,i)=>varietyRecipe(i+1,'早餐菜'+i,'breakP'+i,'breakV'+i,'breakS'+i,{mealSlots:['早餐','午餐','晚餐']}));
+  const other=Array.from({length:14},(_,i)=>varietyRecipe(i+20,'其他菜'+i,'otherP'+i,'otherV'+i,'otherS'+i,{mealSlots:['午餐','晚餐']}));
+  const week=generateWeek([...shared,...other],varietyOptions({mealTypes:['breakfast','lunch','dinner']}));
+  const meals=allWeekMeals(week);
+  assert.equal(meals.length,21);
+  assert.equal(new Set(meals.map(meal=>recipeDisplayIdentity(meal))).size,21);
+  assert.ok(meals.filter(meal=>meal.mealType==='breakfast').every(meal=>shared.some(r=>r.id===meal.recipeId)));
+  assert.ok(!week.relaxedRules.some(rule=>rule.includes('菜式重复')));
+});
+
+test('when dishes are exhausted, reuse is flagged and excluded alternatives are not resurrected',()=>{
+  const allowed=varietyRecipe(1,'鸡肉软饭','鸡肉','土豆','软饭');
+  const variant={...allowed,id:2,name:'鸡肉软饭·搭配2'};
+  const unsafe=varietyRecipe(3,'别的菜','牛肉','南瓜','软面条');
+  const week=generateWeek([allowed,variant,unsafe],varietyOptions({excluded:['牛肉']}));
+  assert.ok(allWeekMeals(week).every(meal=>meal.recipeId!==3));
+  assert.equal(new Set(allWeekMeals(week).map(recipeDisplayIdentity)).size,1);
+  assert.ok(week.relaxedRules.some(rule=>rule.includes('菜式重复')));
+});
+
+test('replacement avoids current title/core, other used dishes and current similar staple where alternatives exist; preserves meal snapshots',()=>{
+  const current=varietyRecipe(1,'鸡肉土豆饭','鸡肉','土豆','家庭软饭');
+  const currentVariant={...current,id:2,name:'鸡肉土豆饭·搭配2'};
+  const sameDish={...current,id:3,name:'土豆鸡肉饭'};
+  const used=varietyRecipe(4,'猪肉南瓜面','猪肉','南瓜','软面条');
+  const usedAlias={...used,id:5,name:'南瓜猪肉面'};
+  const similar=varietyRecipe(6,'豆腐胡萝卜饭','豆腐','胡萝卜','宝宝盖饭');
+  const fresh=varietyRecipe(7,'豆腐西兰花小饼','豆腐','西兰花','蔬菜小饼');
+  const unsafe=varietyRecipe(8,'过敏面','猪肉','南瓜','软面条',{allergens:['小麦']});
+  const catalog=[current,currentVariant,sameDish,used,usedAlias,similar,fresh,unsafe];
+  const actualMeal={name:'家常菜',amount:'半碗',occurredAt:'2026-12-25T12:00:00+08:00'};
+  const week={babyId:'synthetic',days:[{date:'2026-12-25',meals:[
+    {id:'target',recipeId:1,status:'eaten',mealType:'lunch',name:current.name,actualMeal},
+    {id:'other',recipeId:4,status:'eaten',mealType:'dinner',name:used.name,actualMeal:{name:'实际其他餐'}}
+  ]}]};
+  const before=structuredClone(week);
+  const changed=replaceMeal(week,'target',catalog,{stage:'stage4',excluded:['小麦'],random:()=>0});
+  assert.equal(changed.days[0].meals[0].recipeId,7);
+  assert.equal(changed.days[0].meals[0].status,'eaten');
+  assert.deepEqual(changed.days[0].meals[0].actualMeal,actualMeal);
+  assert.deepEqual(changed.days[0].meals[1],before.days[0].meals[1]);
+  assert.deepEqual(week,before);
+});
+
+test('replacement explicitly refuses a different ID that would merely repeat the same dish',()=>{
+  const recipe=varietyRecipe(1,'鸡肉软饭','鸡肉','土豆','软饭');
+  const catalog=[recipe,{...recipe,id:2,name:'鸡肉软饭·搭配2'},{...recipe,id:3,name:'土豆鸡肉饭'}];
+  const week={days:[{meals:[{id:'target',recipeId:1,mealType:'lunch'}]}]};
+  assert.throws(()=>replaceMeal(week,'target',catalog,{stage:'stage4'}),/没有其他安全食谱可以替换/);
+});
+
+test('stage helper only offers tagged breakfast; explicit breakfast still fails rather than relaxing exclusions or slot metadata',()=>{
+  for(const stage of ['stage1','stage2','stage3']) {
+    assert.deepEqual(menuMealTypesForStage(recipes,stage),['lunch','dinner']);
+    assert.throws(()=>generateWeek(recipes,varietyOptions({stage,mealTypes:['breakfast']})),/早餐/);
+  }
+  assert.deepEqual(menuMealTypesForStage(recipes,'stage4'),['breakfast','lunch','dinner']);
+  const catalog=[
+    varietyRecipe(1,'早餐','鸡肉','土豆','软饭',{mealSlots:['早餐'],allergens:['鸡蛋']}),
+    varietyRecipe(2,'午饭','猪肉','南瓜','软面条',{mealSlots:['午餐','晚餐']})
+  ];
+  assert.deepEqual(menuMealTypesForStage(catalog,'stage4'),['breakfast','lunch','dinner']);
+  assert.throws(()=>generateWeek(catalog,varietyOptions({mealTypes:menuMealTypesForStage(catalog,'stage4'),excluded:['鸡蛋']})),/早餐/);
+});
+
+test('real catalog menus across seeded trials use distinct display and core dishes without changing catalog IDs',()=>{
+  const byId=new Map(recipes.map(recipe=>[recipe.id,recipe]));
+  const rand=seed=>()=>((seed=(seed*1664525+1013904223)>>>0)/2**32);
+  for(const stage of ['stage1','stage2','stage3','stage4']){
+    const mealTypes=menuMealTypesForStage(recipes,stage);
+    for(let seed=1;seed<=8;seed++){
+      const week=generateWeek(recipes,varietyOptions({stage,mealTypes,random:rand(seed)}));
+      const selected=allWeekMeals(week).map(meal=>byId.get(meal.recipeId));
+      assert.equal(selected.length,7*mealTypes.length);
+      assert.ok(selected.every(recipe=>recipe.stage===stage));
+      assert.equal(new Set(selected.map(recipeDisplayIdentity)).size,selected.length);
+      assert.equal(new Set(selected.map(recipeDishIdentity)).size,selected.length);
+      assert.ok(!week.relaxedRules.some(rule=>rule.includes('菜式重复')));
+    }
+  }
+});
+
+test('explicit contradictory dish name, staple and vegetable labels cannot bypass excluded foods',()=>{
+  const catalog=[
+    varietyRecipe(1,'牛肉口蘑软饭','鸡肉','土豆','软饭',{ingredients:['鸡肉 10g','土豆 15g']}),
+    varietyRecipe(2,'鸡肉南瓜小饼','鸡肉','南瓜','小麦面粉饼',{ingredients:['鸡肉 10g','南瓜 15g']}),
+    varietyRecipe(3,'鸡肉小饼','鸡肉','鸡蛋','小饼',{ingredients:['鸡肉 10g']}),
+    varietyRecipe(4,'明确可选菜','猪肉','南瓜','软面条',{ingredients:['猪肉 10g','南瓜 15g']})
+  ];
+  const week=generateWeek(catalog,varietyOptions({excluded:['牛肉','小麦','鸡蛋']}));
+  assert.ok(allWeekMeals(week).every(meal=>meal.recipeId===4));
+});
+
+test('stage5 legacy recipes remain browseable but cannot be silently chosen by the planner',()=>{
+  assert.throws(()=>safeCandidates(recipes,{stage:'stage5'}),/精选/);
+  assert.throws(()=>generateWeek(recipes,varietyOptions({stage:'stage5',mealTypes:['lunch','dinner']})),/精选/);
 });

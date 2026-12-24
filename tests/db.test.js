@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { STORE_NAMES, SCHEMA_VERSION } from '../src/core/schema.js';
 import { MemoryRepository, IndexedDbRepository } from '../src/db.js';
 
-test('schema exposes all V1 stores', () => {
-  assert.equal(SCHEMA_VERSION, 1);
-  for (const name of ['babies','scheduleTemplates','taskInstances','dailyRecords','sleepSessions','growthMeasurements','toothRecords','newFoodObservations','reminders','weeklyMenus','shoppingItems','foodPreferences','appSettings']) assert.ok(STORE_NAMES.includes(name), name);
+test('schema exposes all V1 stores plus growth diaries', () => {
+  assert.equal(SCHEMA_VERSION, 2);
+  for (const name of ['babies','scheduleTemplates','taskInstances','dailyRecords','sleepSessions','growthMeasurements','toothRecords','newFoodObservations','reminders','weeklyMenus','shoppingItems','foodPreferences','appSettings','growthDiaries']) assert.ok(STORE_NAMES.includes(name), name);
 });
 
 test('repository performs CRUD by stable id and isolates babies', async () => {

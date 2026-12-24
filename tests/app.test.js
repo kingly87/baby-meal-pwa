@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { MemoryRepository } from '../src/db.js';
-import { loadApplicationModel, bindOnboardingActions, bindRecipeSearchInput, bindTimelineFilter, ensureDailySchedule, recalculateScheduleForSleep, loadDailyTrend, createTrendState, loadRenderData, runRefreshCycle, createRefreshCoordinator, createAsyncEpoch, runNotificationSchedule, runDataReplacement, changeNotificationScheduling, lockApplicationAfterCommittedReplacement, syncNotifiedTasks, generateCurrentMenu, confirmHistoryEdit, runMenuGeneration, runMenuGenerationClick, growthViewProps, formatDateTimeLocal, actualMealDialogModel, actualMealFormInput, bindActualMealActions } from '../src/app.js';
+import { loadApplicationModel, bindOnboardingActions, bindRecipeSearchInput, bindTimelineFilter, ensureDailySchedule, recalculateScheduleForSleep, loadDailyTrend, createTrendState, loadRenderData, runRefreshCycle, createRefreshCoordinator, createAsyncEpoch, runNotificationSchedule, runDataReplacement, changeNotificationScheduling, lockApplicationAfterCommittedReplacement, syncNotifiedTasks, generateCurrentMenu, confirmHistoryEdit, runMenuGeneration, runMenuGenerationClick, growthViewProps, formatDateTimeLocal, actualMealDialogModel, actualMealFormInput, bindActualMealActions, dailyRecordEditModel, dailyRecordFormPatch, reconcileRecipeBrowserStage } from '../src/app.js';
 
 test('actual meal dialog defaults today and historical days to local clock and converts form values',()=>{
   const now=new Date(2026,7,16,9,7,45),today=actualMealDialogModel({day:{date:'2026-08-16'},meal:{status:'planned'},now}),historicalDefault=actualMealDialogModel({day:{date:'2026-08-03'},meal:{status:'planned'},now}),history=actualMealDialogModel({day:{date:'2026-08-03'},meal:{status:'eaten',actualMeal:{name:'粥',occurredAt:'2026-08-03T01:02:00.000Z',amount:'一碗',note:'好'}},now});
@@ -94,6 +94,7 @@ import { AppStore } from '../src/store.js';
 import { createMenuBrowser, updateMenuAtomically } from '../src/features/meals/menu-browser.js';
 import { mealsView } from '../src/ui/meals.js';
 import { recipes } from '../data/recipes.js';
+import { generateWeek } from '../src/features/meals/planner.js';
 
 test('targeted history mutation writes only the requested weekly menu',async()=>{
   const repo=new MemoryRepository({weeklyMenus:[{id:'current',babyId:'b1',startDate:'2026-08-10',value:1},{id:'old',babyId:'b1',startDate:'2026-08-03',value:2}]});
@@ -594,4 +595,62 @@ test('committed replacement failure removes old actions and exposes one accessib
   assert.doesNotMatch(body.innerHTML,/old-action/);
   assert.equal(oldAction.clicked,false);
   reloadButton.onclick();assert.equal(reloaded,true);
+});
+
+test('all daily record edit dialogs show actual local date/time and keep untouched seconds',()=>{
+ for(const type of ['milk','water','stool','urine','toilet']){
+  const item={id:'r',babyId:'b',type,value:type==='milk'?120:1,note:'备注',occurredAt:new Date(2026,11,24,22,30,37,123).toISOString()};
+  const model=dailyRecordEditModel(item);
+  assert.match(model.body,/发生日期和时间/);
+  assert.match(model.body,/name="occurredAt" type="datetime-local" value="2026-12-24T22:30" required/);
+  const unchanged=dailyRecordFormPatch(item,{value:item.value,note:item.note,occurredAt:'2026-12-24T22:30'},model);
+  assert.equal(unchanged.occurredAt,undefined);
+  assert.equal(unchanged.babyId,'b');assert.equal(unchanged.expectedActiveBabyId,'b');
+  const changed=dailyRecordFormPatch(item,{value:item.value,note:item.note,occurredAt:'2026-12-23T09:15'},model);
+  assert.equal(changed.occurredAt,'2026-12-23T09:15');
+  assert.throws(()=>dailyRecordFormPatch(item,{value:item.value,note:item.note,occurredAt:''},model),/时间/);
+ }
+});
+
+test('real legacy recipe stages explicitly generate only lunch and dinner when breakfast has no metadata',async()=>{
+  for(const stage of ['stage1','stage2','stage3']){
+    assert.equal(recipes.some(recipe=>recipe.stage===stage&&Array.isArray(recipe.mealSlots)&&recipe.mealSlots.includes('早餐')),false,stage);
+    let sequence=0;const captured=[];
+    const generated=await generateCurrentMenu({repository:{},weeks:[],current:null,baby:{id:'legacy-'+stage,stage},recipes,date:'2026-08-15',createId:()=>stage+'-'+(++sequence),generate:(catalog,options)=>{captured.push(options.mealTypes);return generateWeek(catalog,options)},save:async()=>{}});
+    assert.deepEqual(captured,[['lunch','dinner']],stage);
+    assert.equal(generated.days.length,7);
+    for(const day of generated.days)assert.deepEqual(day.meals.map(meal=>meal.mealType),['lunch','dinner']);
+    assert.equal(generated.days.flatMap(day=>day.meals).length,14);
+    assert.ok(generated.relaxedRules.includes('早餐暂无已标注食谱，本次仅生成午晚餐'));
+    assert.ok(generated.days.flatMap(day=>day.meals).every(meal=>recipes.find(recipe=>recipe.id===meal.recipeId)?.stage===stage));
+  }
+});
+test('stage with breakfast metadata cannot silently drop breakfast when exclusions eliminate safe options',async()=>{
+  const stage='stage4',catalog=[
+    {id:'egg',stage,name:'蒸蛋',ingredients:['鸡蛋'],protein:'鸡蛋',group:'蛋类',staple:'蛋',mealSlots:['早餐']},
+    {id:'rice',stage,name:'米饭',ingredients:['大米'],protein:'无',group:'主食',staple:'米饭',mealSlots:['午餐','晚餐']}
+  ];
+  let saved=false;
+  await assert.rejects(generateCurrentMenu({repository:{},weeks:[],current:null,baby:{id:'b',stage},recipes:catalog,date:'2026-08-15',generate:(items,options)=>{
+      assert.deepEqual(options.mealTypes,['breakfast','lunch','dinner']);
+      return generateWeek(items,{...options,excluded:['鸡蛋']})
+    },save:async()=>{saved=true}}),/早餐/);
+  assert.equal(saved,false);
+});
+test('menu generation ignores preferences read for a baby who is no longer selected; read error never falls back to unrestricted generation',async()=>{
+  const button={disabled:false},event={currentTarget:button},notices=[];
+  let built=false,resolve,active=true;
+  const pending=new Promise(done=>resolve=done);
+  const slow=runMenuGenerationClick({event,loadPreferences:()=>pending,isCurrent:()=>active,buildOptions:()=>{built=true},notify:message=>notices.push(message)});
+  active=false;resolve({excluded:['鸡蛋']});
+  assert.equal(await slow,null);assert.equal(built,false);
+  const failed=await runMenuGenerationClick({event,loadPreferences:async()=>{throw new Error('read failed')},buildOptions:()=>{built=true},notify:message=>notices.push(message)});
+  assert.equal(failed,null);assert.equal(built,false);assert.match(notices.at(-1),/饮食偏好/);
+});
+test('recipe browsing follows a changed baby stage without overriding the explicit all-stages choice',()=>{
+ const browser={stage:'stage5',query:'米饭',chewingLevel:'all',fingerFood:'all',limit:72};
+ assert.deepEqual(reconcileRecipeBrowserStage(browser,'stage4'),{...browser,stage:'stage4',collection:'curated',limit:24});
+ assert.strictEqual(reconcileRecipeBrowserStage(browser,'stage5'),browser);
+ const all={...browser,stage:'all'};
+ assert.strictEqual(reconcileRecipeBrowserStage(all,'stage4'),all);
 });

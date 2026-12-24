@@ -16,7 +16,7 @@ const restorePayload = {
 test('backup exports version, timestamp, all stores and counts', async () => {
   const repo=new MemoryRepository(); await repo.put('babies',{id:'b1',name:'柚柚'});
   const backup=await createBackup(repo,()=> '2026-07-20T12:00:00.000Z');
-  assert.equal(backup.schemaVersion,1); assert.equal(backup.exportedAt,'2026-07-20T12:00:00.000Z'); assert.equal(backup.counts.babies,1);
+  assert.equal(backup.schemaVersion,2); assert.equal(backup.exportedAt,'2026-07-20T12:00:00.000Z'); assert.equal(backup.counts.babies,1);
   assert.equal(previewBackup(JSON.stringify(backup)).babyCount,1);
 });
 

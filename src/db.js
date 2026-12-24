@@ -31,8 +31,15 @@ export class IndexedDbRepository {
     if (!this.#indexedDB) throw new Error('当前浏览器不支持本地数据库');
     if (!this.#dbPromise) this.#dbPromise = new Promise((resolve, reject) => {
       const request = this.#indexedDB.open(this.#name, SCHEMA_VERSION);
+      let blocked = false;
       request.onupgradeneeded = () => { for (const name of STORE_NAMES) if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name, { keyPath: 'id' }); };
-      request.onsuccess = () => resolve(request.result);
+      request.onblocked = () => { blocked = true; reject(new Error('请关闭其他打开本应用的页面，再重新打开应用完成数据库升级')); };
+      request.onsuccess = () => {
+        const db = request.result;
+        if (blocked) { db.close(); return; }
+        db.onversionchange = () => { db.close(); this.#dbPromise = undefined; };
+        resolve(db);
+      };
       request.onerror = () => reject(request.error);
     });
     return this.#dbPromise;

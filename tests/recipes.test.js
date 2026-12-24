@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { recipes } from '../data/recipes.js';
+import { legacyRecipes as recipes } from '../data/recipes.js';
 import { curatedStage4Rows } from '../data/stage4-recipes-v2-rows.js';
 import { buildStage4RecipesV2 } from '../data/stage4-recipes-v2.js';
 import { validateChewingRecipe } from '../src/features/meals/recipe-details.js';

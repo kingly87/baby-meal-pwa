@@ -378,7 +378,7 @@ test('recipe browser restores controlled filter values after a refresh render', 
 
 test('application owns recipe filter and paging state across refresh renders', async () => {
   const app=await readFile('src/app.js','utf8');
-  assert.match(app,/let recipeBrowser=\{stage:null,query:'',chewingLevel:'all',fingerFood:'all',limit:24\}/);
+  assert.match(app,/let recipeBrowser=\{stage:null,collection:'curated',query:'',chewingLevel:'all',fingerFood:'all',limit:24\}/);
   assert.match(app,/mealsView\(\{[^}]*recipeBrowser\}\)/);
   assert.match(app,/recipeBrowser=readRecipeFilters\(\)/);
   assert.match(app,/recipeBrowser=\{\.\.\.recipeBrowser,limit:recipeBrowser\.limit\+24\}/);
@@ -608,7 +608,8 @@ test('settings backup copy states the supported schema and compatible legacy fie
 test('current menu copy describes a rolling seven-day range while history stays history',async()=>{
   const html=mealsView({week:null,weeks:[],menuBrowser:{mode:'current'}});
   assert.match(html,/当前7天菜单/);
-  assert.match(html,/生成7天菜单/);
+  assert.match(html,/生成7天午晚餐/);
+  assert.match(html,/早餐暂无已标注食谱/);
   assert.match(html,/还没有当前7天菜单/);
   assert.match(html,/历史菜单/);
   assert.doesNotMatch(html,/本周菜单/);

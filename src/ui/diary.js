@@ -1,0 +1,232 @@
+import{localDateKey}from'../core/dates.js';
+import{buildDiaryFacts}from'../features/diary/facts.js';
+import{generateDiaryDraft}from'../features/diary/writer.js';
+import{getDiary,listDiaries,saveDiary}from'../features/diary/repository.js';
+import{esc}from'./render.js';
+
+const styles={parent:'父母视角',baby:'宝宝第一人称',storybook:'绘本风'};
+const dateIsValid=value=>{
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(value))return false;
+  const date=new Date(value+'T12:00:00');
+  return !Number.isNaN(date.getTime())&&localDateKey(date)===value;
+};
+const errorText=error=>error?.message||String(error);
+
+// Editor state survives unrelated app renders; asynchronous results are scoped to one baby and day.
+export function createDiarySession({repository,now=()=>new Date(),confirm=globalThis.confirm,notify=()=>{},read=getDiary,list=listDiaries,build=buildDiaryFacts,generate=generateDiaryDraft,write=saveDiary,onChange=()=>{}}){
+  let state={},epoch=0,paused=false;
+  const blank=(babyId=null,date=localDateKey(now()),babyName="",birthday="")=>({babyId,babyName,birthday,date,editing:false,selectedStyle:'parent',style:'parent',title:'',body:'',facts:null,saved:false,savedDates:[],dirty:false,busy:false,loaded:false,status:'',error:''});
+  state=blank();
+  function update(values,reason='draw'){Object.assign(state,values);onChange(reason)}
+  const current=token=>token===epoch&&!paused;
+  function canLeave(){
+    if(state.busy){notify('日记正在处理，请稍候');return false}
+    return !state.dirty||confirm('当前日记尚未保存，确定放弃这次修改？');
+  }
+  async function load(babyId,date,babyName=state.babyName,birthday=state.birthday){
+    if(!babyId||!dateIsValid(date)||date>localDateKey(now()))return false;
+    const token=++epoch;
+    state=blank(babyId,date,babyName,birthday);
+    update({busy:true,status:'正在读取本地日记…'});
+    try{
+      const [record,records]=await Promise.all([read(repository,{babyId,date}),list(repository,{babyId})]);
+      if(!current(token))return false;
+      if(record&&(record.babyId!==babyId||record.date!==date))throw new Error('日记与当前宝宝或日期不匹配');
+      const savedDates=[...new Set(records.filter(item=>item.babyId===babyId&&dateIsValid(item.date)&&item.date<=localDateKey(now())).map(item=>item.date))].sort().reverse();
+      const style=record&&Object.hasOwn(styles,record.style)?record.style:'parent';
+      update({loaded:true,busy:false,savedDates,saved:Boolean(record),selectedStyle:style,style,title:record?.title||'',body:record?.body||'',facts:record?.facts||null,status:''});
+      return true;
+    }catch(error){if(current(token))update({busy:false,loaded:false,status:'',error:'读取日记失败：'+errorText(error)});return false}
+  }
+  async function setBaby(babyId,babyName,birthday=""){
+    if(paused||!babyId)return false;
+    if(state.babyId===babyId){if(state.babyName!==babyName||state.birthday!==birthday)update({babyName,birthday});return true}
+    return load(babyId,localDateKey(now()),babyName,birthday);
+  }
+  async function setDate(date){
+    if(paused||!dateIsValid(date)||date>localDateKey(now())){update({error:'请选择有效的今天或过去日期。'});return false}
+    if(date===state.date){onChange('draw');return true}
+    if(!canLeave()){onChange('draw');return false}
+    return load(state.babyId,date);
+  }
+  function edit(field,value){
+    if(paused||state.busy||!state.loaded||!['title','body'].includes(field))return;
+    if(state[field]!==value)update({[field]:value,dirty:true,error:'',status:''},'edit');
+  }
+  function beginEdit(){if(!paused&&state.loaded&&!state.busy)update({editing:true,error:''},'editing')}
+  function preview(){if(!state.busy)update({editing:false},'preview')}
+  function chooseStyle(style){if(state.loaded&&!state.busy&&Object.hasOwn(styles,style))update({selectedStyle:style},'edit')}
+  async function generateDraft(){
+    if(paused||state.busy||!state.loaded)return false;
+    if((state.saved||state.dirty||state.body||state.title)&&!confirm('生成新草稿会替换当前编辑内容，已保存日记在再次保存前保持不变。继续吗？'))return false;
+    const token=++epoch,{babyId,date,selectedStyle}=state;
+    update({busy:true,error:'',status:'正在整理当天真实记录…'});
+    try{
+      const facts=await build(repository,{babyId,date,now:now()});
+      if(!current(token))return false;
+      if(facts?.babyId!==babyId||facts?.date!==date||!Array.isArray(facts.entries))throw new Error('读取到不匹配的记录');
+      const draft=generate(facts,{style:selectedStyle});
+      if(typeof draft.title!=='string'||typeof draft.body!=='string'||draft.style!==selectedStyle)throw new Error('生成的草稿格式不正确');
+      // A completed sleep ending at midnight (or a real sleep start) can be
+      // represented in the timeline without a nonzero daily-summary slice.
+      const storyEntries=facts.storyContext?.version===1&&Array.isArray(facts.storyContext.events)?facts.storyContext.events:facts.entries;
+      const hasPublic=storyEntries.some(entry=>entry&&entry.private!==true);
+      // Pass any optional comparison context through unchanged; the repository
+      // validates and retains only its permitted, minimal derived evidence.
+      update({busy:false,editing:false,style:draft.style,title:draft.title,body:draft.body,facts,dirty:true,status:hasPublic?'':'这一天暂无可用于日记的记录，可点击编辑补充。'},'generated');
+      return true;
+    }catch(error){if(current(token))update({busy:false,error:'生成草稿失败：'+errorText(error),status:''});return false}
+  }
+  async function save(){
+    if(paused||state.busy||!state.loaded)return false;
+    const {babyId,babyName,date,title,body,style,facts}=state;
+    if(!title.trim()||!body.trim()){update({error:'请填写标题和正文后保存。'});return false}
+    // Do not invent source facts for manually written text.
+    const input={babyId,date,title:title.trim(),body:body.trim(),style,facts:facts||{babyId,date,babyName,entries:[]}};
+    const token=++epoch;
+    update({busy:true,error:'',status:'正在保存…'});
+    try{
+      await write(repository,input);
+      if(!current(token))return false;
+      update({busy:false,editing:false,saved:true,dirty:false,title:input.title,body:input.body,facts:input.facts,savedDates:[...new Set([date,...state.savedDates])].sort().reverse(),status:'日记已保存。'},'saved');
+      return true;
+    }catch(error){if(current(token))update({busy:false,error:'保存日记失败：'+errorText(error),status:'未保存，编辑内容已保留。'});return false}
+  }
+  function reset(){epoch++;state=blank();onChange('draw')}
+  return{state:()=>({...state,savedDates:[...state.savedDates]}),shouldWarn:()=>state.dirty||state.busy,setBaby,setDate,edit,beginEdit,preview,chooseStyle,generateDraft,save,canLeave,reset,retry:()=>!state.busy&&state.babyId?load(state.babyId,state.date):false,
+    pause(){paused=true;reset()},resume(){paused=false}};
+}
+
+// Summaries deliberately use only recognised, non-private evidence labels from the fact snapshot.
+export function diarySummary(facts){
+  const seen=new Set(),actual=[],marked=[],sleeps=[];let milk=0,milkCount=0,minutes=0,short=0;
+  const numeric=/^喝奶 (\d+(?:\.\d+)?) ml$/;
+  const sleepLabel=/^(?:小睡|夜间睡眠|睡眠) (\d+) 分钟$/;
+  for(const item of Array.isArray(facts?.entries)?facts.entries:[]){
+    if(!item||item.private===true||typeof item.id!=='string'||typeof item.label!=='string'||String(item.detail||'').includes('备注：'))continue;
+    const key=item.kind+':'+item.id;if(seen.has(key))continue;seen.add(key);
+    if(item.kind==='milk'&&item.id.startsWith('dailyRecords:')){
+      const match=numeric.exec(item.label);if(match&&Number.isFinite(Number(match[1]))){milk+=Number(match[1]);milkCount++}
+    }else if(item.kind==='sleep'&&item.id.startsWith('sleepSessions:')){
+      const match=sleepLabel.exec(item.label);const start=typeof item.occurredAt==='string'&&/T/.test(item.occurredAt)?Date.parse(item.occurredAt):NaN;
+      if(match&&Number.isSafeInteger(Number(match[1]))&&Number(match[1])>0){const duration=Number(match[1]);minutes+=duration;sleeps.push({start,duration,short:false})}
+      else if(/^(?:小睡|夜间睡眠|睡眠) 不足 1 分钟$/.test(item.label)){short++;sleeps.push({start,duration:0,short:true})}
+    }else if(item.kind==='meal'&&item.id.startsWith('weeklyMenus:')){
+      if(item.label.startsWith('实际餐食记录：')&&item.label.slice(7).trim())actual.push(item.label.slice(7).trim());
+      else if(item.label.startsWith('菜单已标记吃过：')&&item.label.slice(8).trim())marked.push(item.label.slice(8).trim());
+    }
+  }
+  const cards=[];
+  if(milkCount&&Number.isFinite(milk))cards.push({kind:'milk',label:'已记录奶量',value:new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2}).format(milk)+' ml',detail:milkCount+' 次记录'});
+  if(sleeps.length){
+    // Facts use rounded minutes; if another start is within the rounding uncertainty,
+    // do not claim an exact sum for possibly overlapping naps.
+    const ordered=sleeps.slice().sort((a,b)=>a.start-b.start);
+    let overlaps=ordered.length>1&&(ordered.some(item=>!Number.isFinite(item.start))||!Number.isSafeInteger(minutes));
+    let latestEnd=-Infinity;
+    for(const item of ordered){
+      if(!Number.isFinite(item.start))continue;
+      if(item.start<latestEnd)overlaps=true;
+      latestEnd=Math.max(latestEnd,item.start+(item.short?60000:item.duration*60000+30000));
+    }
+    const main=minutes>=60?Math.floor(minutes/60)+' 小时'+(minutes%60?' '+minutes%60+' 分':''):minutes?minutes+' 分钟':'';
+    const count=ordered.length+' 段已结束记录';
+    if(overlaps)cards.push({kind:'sleep',label:'睡眠',value:ordered.length+' 段记录',detail:'时段可能重叠或时间缺失，合计待核对'});
+    else if(short===ordered.length)cards.push({kind:'sleep',label:'睡眠',value:short===1?'不足 1 分钟':short+' 段短睡眠记录',detail:short===1?count:'单段不足 1 分钟，未合计时长'});
+    else if(main)cards.push({kind:'sleep',label:'记录睡眠',value:main,detail:count+(short?' · 另有短睡眠未计入':'')});
+  }
+  const actualNames=[...new Set(actual)],markedNames=[...new Set(marked)].filter(name=>!actualNames.includes(name));
+  if(actualNames.length)cards.push({kind:'meal',label:'实际辅食 / 餐食',value:actualNames.join('、'),detail:'实际餐食记录'});
+  if(markedNames.length)cards.push({kind:'menu',label:'菜单勾选',value:markedNames.join('、'),detail:'标记吃过，未记录实际用餐'});
+  return cards;
+}
+export function diaryAge(birthday,date){
+  if(!dateIsValid(birthday)||!dateIsValid(date)||birthday>date)return '';
+  const [y,m,d]=date.split('-').map(Number),[birthYear,birthMonth,birthDay]=birthday.split('-').map(Number);
+  const anniversaryDay=Math.min(birthDay,new Date(Date.UTC(y,m,0)).getUTCDate());
+  const months=(y-birthYear)*12+m-birthMonth-(d<anniversaryDay?1:0);
+  if(months>0)return months+' 个月';
+  const days=Math.round((Date.parse(date+'T00:00:00Z')-Date.parse(birthday+'T00:00:00Z'))/86400000);
+  return Number.isFinite(days)&&days>=0?'出生第 '+(days+1)+' 天':'';
+}
+function pageDate(date){
+  if(!dateIsValid(date))return '';
+  const [year,month,day]=date.split('-').map(Number);
+  const weekday=new Date(date+'T12:00:00').toLocaleDateString('zh-CN',{weekday:'long'});
+  return year+' 年 '+month+' 月 '+day+' 日 · '+weekday;
+}
+export function diaryView(state,{today=localDateKey()}={}){
+  const editable=state.loaded&&!state.busy,locked=editable?'':' disabled',busy=state.busy?' disabled':'';
+  const hasStory=Boolean(state.title.trim()||state.body.trim()),editing=state.editing===true;
+  const canSave=editable&&Boolean(state.title.trim()&&state.body.trim());
+  const showSave=editing||state.dirty;
+  const age=diaryAge(state.birthday,state.date);
+  const savedText=state.dirty?'未保存的草稿':state.saved?'已保存':'';
+  const firstAction=!hasStory&&!editing?`<button id="diary-generate" type="button" class="button diary-main"${locked}>生成日记</button><button id="diary-edit" class="button diary-outline" type="button"${locked}>自己写</button>`:'';
+  const story=editing
+    ?`<div class="diary-editor"><label for="diary-entry-title">标题</label><input id="diary-entry-title" type="text" value="${esc(state.title)}" placeholder="给今天起一个名字"${locked}><label for="diary-body">正文</label><textarea id="diary-body" rows="8" placeholder="写下值得记住的小事…"${locked}>${esc(state.body)}</textarea></div>`
+    :hasStory?`<h3 id="diary-story-title" class="diary-story-title" tabindex="-1">${esc(state.title||'无标题')}</h3><div id="diary-story-body" class="diary-story-body">${esc(state.body)}</div>`
+    :`<div class="diary-blank"><span class="diary-blank-mark" aria-hidden="true">✳</span><h3>每一天，都值得记下</h3><p>把日常里的小事，写成属于这一天的回忆。</p></div>`;
+  const moreGenerate=hasStory||editing?`<button id="diary-generate" type="button" class="button diary-outline"${locked}>重新生成草稿</button>`:'';
+  const editAction=hasStory&&!editing?`<button id="diary-edit" type="button" class="button diary-outline"${locked}>编辑日记</button>`:editing?`<button id="diary-preview" type="button" class="button diary-outline"${locked}>预览日记</button>`:'';
+  return `<div class="diary-heading"><div><p class="eyebrow">平凡日子里的小小回忆</p><h2 id="diary-title">成长日记</h2></div><span class="diary-heading-mark" aria-hidden="true">✦</span></div>
+    <div class="diary-selectors"><label for="diary-date">日期<input id="diary-date" type="date" value="${esc(state.date)}" max="${esc(today)}"${busy}></label><label for="diary-history">往期日记<select id="diary-history"${busy}${state.savedDates.length?'':' disabled'}><option value="">${state.savedDates.length?'选择往期':'暂无往期'}</option>${state.savedDates.map(date=>`<option value="${esc(date)}"${date===state.date?' selected':''}>${esc(date)}</option>`).join('')}</select></label></div>
+    <article class="diary-paper${editing?' diary-paper-editing':''}" aria-label="日记书页"><header class="diary-paper-meta"><div><time datetime="${esc(state.date)}">${esc(pageDate(state.date))}</time>${age?`<span class="diary-age">${esc(age)}</span>`:''}</div><span id="diary-saved" class="diary-badge" data-diary-status="${state.dirty?'draft':state.saved?'saved':'empty'}"${savedText?'':' hidden'}>${savedText}</span></header>
+    <div class="diary-story">${story}</div></article>
+    <div id="diary-status" class="diary-status" role="status" aria-live="polite"${state.status?'':' hidden'}>${esc(state.status)}</div><p id="diary-error" class="dialog-error" role="alert"${state.error?'':' hidden'}>${esc(state.error)}</p>
+    <button id="diary-retry" class="button diary-outline" type="button"${!state.loaded&&!state.busy&&state.error?'':' hidden'}>重新读取</button>
+    <div class="diary-actions">${firstAction}<button id="diary-save" type="button" class="button diary-main"${showSave?'':' hidden'}${canSave?'':' disabled'}>保存日记</button>${editAction}</div>
+    <details id="diary-tools" class="diary-tools"><summary>文风与更多</summary><div class="diary-tools-content"><label for="diary-style">草稿风格</label><select id="diary-style"${locked}>${Object.entries(styles).map(([key,label])=>`<option value="${key}"${key===state.selectedStyle?' selected':''}>${label}</option>`).join('')}</select>${moreGenerate}<p>本地模板沿一天的时间线、结合可用的往日记录生成草稿，不联网。默认不写入私密记录，可自行编辑。</p></div></details>`;
+}
+
+export function createDiaryPanel({repository,document=globalThis.document,now=()=>new Date(),notify=()=>{},confirm=globalThis.confirm}){
+  let panel=null;
+  const session=createDiarySession({repository,now,notify,confirm,onChange:draw});
+  function draw(reason){
+    if(!panel)return;
+    const state=session.state(),q=selector=>panel.querySelector(selector);
+    if(reason==='edit'){
+      const status=q('#diary-status');status.textContent=state.status;status.hidden=!state.status;
+      const error=q('#diary-error');error.textContent=state.error;error.hidden=!state.error;
+      const save=q('#diary-save');save.disabled=!state.loaded||state.busy||!state.title.trim()||!state.body.trim();save.hidden=!state.editing&&!state.dirty;
+      const badge=q('#diary-saved');badge.textContent=state.dirty?'未保存的草稿':state.saved?'已保存':'';badge.hidden=!badge.textContent;badge.dataset.diaryStatus=state.dirty?'draft':state.saved?'saved':'empty';
+      return;
+    }
+    const toolsOpen=q('#diary-tools')?.open;
+    panel.innerHTML=diaryView(state,{today:localDateKey(now())});
+    if(toolsOpen&&!['generated','saved','editing','preview'].includes(reason))q('#diary-tools').open=true;
+    if(q('#diary-story-title'))q('#diary-story-title').textContent=state.title||'无标题';
+    if(q('#diary-story-body'))q('#diary-story-body').textContent=state.body;
+    q('#diary-date').onchange=event=>session.setDate(event.target.value);
+    q('#diary-history').onchange=event=>{if(event.target.value)session.setDate(event.target.value)};
+    q('#diary-style').onchange=event=>session.chooseStyle(event.target.value);
+    if(q('#diary-entry-title'))q('#diary-entry-title').oninput=event=>session.edit('title',event.target.value);
+    if(q('#diary-body'))q('#diary-body').oninput=event=>session.edit('body',event.target.value);
+    if(q('#diary-edit'))q('#diary-edit').onclick=()=>session.beginEdit();
+    if(q('#diary-preview'))q('#diary-preview').onclick=()=>session.preview();
+    if(reason==='editing')q('#diary-entry-title')?.focus({preventScroll:true});
+    q('#diary-generate').onclick=()=>session.generateDraft();
+    q('#diary-save').onclick=()=>session.save();
+    q('#diary-retry').onclick=()=>session.retry();
+  }
+  function attach(host,baby){
+      if(!host||!baby?.id)return;
+      const previous=session.state();
+      if(previous.babyId&&previous.babyId!==baby.id&&session.shouldWarn()){
+        // A different browser tab may switch the shared active-baby setting.
+        // Never show an old baby’s pending draft under the new baby’s heading.
+        const notice=document.createElement("section");notice.className="panel diary-panel";
+        notice.innerHTML='<h2>成长日记</h2><p role="status">另一位宝宝有尚未保存或正在处理的日记。可切换回原宝宝继续，或主动放弃草稿后打开当前日记。</p><button class="button secondary" type="button">打开当前宝宝日记</button>';
+        notice.querySelector("button").onclick=()=>{if(session.canLeave()){session.reset();attach(host,baby)}};
+        host.replaceChildren(notice);return false;
+      }
+      if(!panel){panel=document.createElement('section');panel.className='panel diary-panel';panel.setAttribute('aria-labelledby','diary-title');draw('draw')}
+      // Move the existing panel instead of replacing input nodes on background refresh.
+      if(panel.parentNode!==host)host.replaceChildren(panel);
+      return session.setBaby(baby.id,baby.name,baby.birthday||"");
+  }
+  return{attach,
+    prepareBabySwitch(babyId){if(session.state().babyId===babyId)return true;if(!session.canLeave())return false;session.reset();return true},
+    canLeave:session.canLeave,shouldWarn:session.shouldWarn,reset:session.reset,pause:session.pause,resume:session.resume
+  };
+}
