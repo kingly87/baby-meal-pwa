@@ -1,3 +1,4 @@
+import {AI_CONFIG_KEY} from '../diary/ai-client.js';
 import { SCHEMA_VERSION, STORE_NAMES } from '../../core/schema.js';
 import { parseAndValidateBackup } from './validate.js';
 
@@ -25,4 +26,4 @@ export async function restoreBackupIntoEmpty(repository, text) {
     return {schemaVersion:backup.schemaVersion,exportedAt:backup.exportedAt,babyCount:backup.data.babies.length,recordCount:STORE_NAMES.reduce((sum,store)=>sum+backup.data[store].length,0)};
   });
 }
-export async function resetApplication(repository, storage = globalThis.localStorage) { await repository.clearAll(); storage?.removeItem?.('babyGrowthAssistantV1Ui'); storage?.removeItem?.('babyGrowthAssistantV1LastExport'); }
+export async function resetApplication(repository, storage = globalThis.localStorage) { await repository.clearAll(); storage?.removeItem?.('babyGrowthAssistantV1Ui'); storage?.removeItem?.('babyGrowthAssistantV1LastExport'); storage?.removeItem?.(AI_CONFIG_KEY); globalThis.sessionStorage?.removeItem('baby-diary-ai-session-v1'); }

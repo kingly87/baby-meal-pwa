@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {buildAiDiaryPayload} from '../src/features/diary/writer.js';
-import {generateAiDiary,validateAiConfig} from '../src/features/diary/ai-client.js';
+import {generateAiDiary,validateAiConfig,readAiConfig,saveAiConfig,AI_CONFIG_KEY} from '../src/features/diary/ai-client.js';
 import {createDiarySession} from '../src/ui/diary.js';
-import {handler,DiaryQuota,validateDraft,MODEL} from '../server/diary/worker.js';
+import {handler,DiaryQuota,validateDraft,draftCheckError,MODEL} from '../server/diary/worker.js';
 import {MemoryRepository} from '../src/db.js';
+import {createBackup,resetApplication} from '../src/features/backup/backup.js';
 
 const date='2026-12-24';
 const entry=(kind,id,hour,label,extra={})=>({kind,id,occurredAt:new Date(2026,11,24,hour).toISOString(),label,detail:'',private:false,...extra});
@@ -207,4 +208,68 @@ test('AI client reports gateway rate limiting, quota exhaustion, provider thrott
   }
   await assert.rejects(()=>generateAiDiary(facts,{style:'parent',config,confirm:()=>true,fetcher:async()=>{calls++;return new Response('not JSON',{status:429})}}),/请求暂时受限/);
   assert.equal(calls,6);
+});
+
+test('diary validator accepts exact Chinese clock and amount equivalents without accepting wrong facts',()=>{
+  const lines=['08:15 喝奶 180ml','13:20 开始小睡','15:30 小睡结束，时长2小时10分钟'];
+  const check=body=>validateDraft({title:'小睡虫',body},lines);
+  assert.equal(check('早上8点15分喝了一百八十毫升奶，下午1点20分开始小睡，下午3点半醒来，睡了两个小时十分钟。'),true);
+  assert.equal(check('08:15喝奶180ml；13:20开始小睡；15:30醒来，睡了2小时10分钟。今天有一点小小的期待。'),true);
+  assert.equal(check('早上8点15分喝了一百九十毫升奶，下午1点20分开始小睡，下午3点半醒来，睡了两个小时十分钟。'),false);
+  assert.equal(check('早上8点15分喝奶180ml；下午3点半醒来，睡了2小时10分钟；下午1点20分开始小睡。'),false);
+  assert.equal(check('早上8点15分喝奶180ml；下午1点20分开始小睡；3点半醒来，睡了2小时10分钟。'),false);
+  assert.equal(check('早上8点15分喝奶180ml；下午1点20分开始小睡；下午3点半醒来，睡了2小时10分钟。好吗？是吗？对吗？'),false);
+  assert.equal(check('早上8点14分喝奶180ml；下午1点20分开始小睡；下午3点半醒来，睡了2小时10分钟。'),false);
+  assert.equal(check('早上8点多喝奶180ml；下午1点20分开始小睡；下午3点半醒来，睡了2小时10分钟。'),false);
+});
+
+test('diary validator recognizes an explicit prior-evening clock and rejects ambiguous shorthand quantities',()=>{
+ const lines=['09:27 夜间睡眠结束，时长11小时2分钟；昨天22:25开始','09:43 喝奶 220ml'];
+ assert.equal(validateDraft({title:'小睡虫',body:'早上9点27分结束这一觉，从昨晚10点25分开始睡了十一小时两分钟。上午9点43分喝奶二百二十毫升。'},lines),true);
+ assert.equal(validateDraft({title:'小睡虫',body:'早上9点27分结束这一觉，从昨晚10点25分开始睡了十一小时两分钟。上午9点43分喝奶二百二毫升。'},lines),false);
+});
+
+
+test('AI config persists across fresh browser sessions, remains removable, and never enters a diary payload',()=>{
+  const store=()=>{const data=new Map();return {getItem:k=>data.get(k)??null,setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)}};
+  const local=store(),legacy=store();
+  legacy.setItem('baby-diary-ai-session-v1',JSON.stringify(config));
+  assert.deepEqual(readAiConfig(local,legacy),config);
+  assert.equal(local.getItem(AI_CONFIG_KEY),null);
+  saveAiConfig(config,local,legacy);
+  assert.deepEqual(readAiConfig(local,store()),config);
+  assert.equal(legacy.getItem('baby-diary-ai-session-v1'),null);
+  assert.doesNotMatch(JSON.stringify(buildAiDiaryPayload(facts)),/fake-family-authorization-token/);
+  saveAiConfig(null,local,legacy);
+  assert.equal(readAiConfig(local,store()),null);
+});
+test('AI error categories preserve safety checks without revealing draft or input',async()=>{
+  const cases=[['08:00喝奶200ml。12:00小米粥，80g。','amount_check'],['08:01喝奶180ml。12:00小米粥，80g。','time_check'],['12:00小米粥，80g。08:00喝奶180ml。','order_check'],['08:00喝奶180ml。12:00小米粥，80g。是吗？好吗？对吗？','question_check'],['08:00喝奶180ml。12:00小米粥，80g。坐上餐椅。','scene_check']];
+  for(const [body,error] of cases){
+    assert.equal(draftCheckError({title:'一天',body},buildAiDiaryPayload(facts).lines),error);
+    const response=await handler(request(),env,{fetcher:async()=>reply(body)});
+    assert.equal(response.status,422);assert.deepEqual(await response.json(),{error,review:{title:'小小日子',body}});
+  }
+  for(const [status,error,pattern] of [[422,'incomplete',/模型输出未完成/],[422,'amount_check',/数量与时间线不符/],[422,'time_check',/时间与时间线不符/],[403,'access',/访问码不正确/],[403,'free_tier_or_access',/Qwen 免费额度/],[422,'__proto__',/草稿未通过检查/]]){
+    await assert.rejects(()=>generateAiDiary(facts,{style:'parent',config,confirm:()=>true,fetcher:async()=>Response.json({error},{status})}),pattern);
+  }
+});
+
+test('saved AI credentials are excluded from backups and cleared by the full device reset',async()=>{
+  const data=new Map(),storage={getItem:k=>data.get(k)??null,setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)};
+  const repo=new MemoryRepository({babies:[{id:'synthetic-baby',name:'Fixture'}]});
+  saveAiConfig(config,storage,storage);
+  const backup=await createBackup(repo);
+  assert.doesNotMatch(JSON.stringify(backup),/fake-family-authorization-token|baby-diary-ai-device-v1/);
+  await resetApplication(repo,storage);
+  assert.equal(storage.getItem(AI_CONFIG_KEY),null);
+});
+
+test('rejected but readable model text is shown separately and never overwrites or saves the original diary',async()=>{
+  const r=new MemoryRepository({babies:[{id:'secret-id',name:'Fixture'}]});
+  const review={title:'未核对',body:'08:00喝奶999ml。'};
+  const session=createDiarySession({repository:r,now:()=>new Date(2026,11,24,23),confirm:()=>true,build:async()=>facts,generateAI:async()=>generateAiDiary(facts,{style:'parent',config,confirm:()=>true,fetcher:async()=>Response.json({error:'amount_check',review},{status:422})})});
+  await session.setBaby('secret-id','Fixture');session.edit('title','旧标题');session.edit('body','旧正文');await session.save();
+  assert.equal(await session.generateDraft('ai'),false);assert.equal(session.state().body,'旧正文');assert.deepEqual(session.state().review,review);assert.equal(session.state().dirty,false);
+  await session.setDate('2026-12-23');assert.equal(session.state().review,null);
 });

@@ -21,7 +21,7 @@ test('manifest identifies 小小日子 with unchanged installation scope and 192
 
 test('service worker has safe caching, navigation fallback and controlled updates', async () => {
   const sw=await readFile('service-worker.js','utf8');
-  assert.ok(sw.includes("const CACHE_NAME='baby-growth-v1-20260720-r45'"));
+  assert.ok(sw.includes("const CACHE_NAME='baby-growth-v1-20260720-r50'"));
   for(const token of ['response.ok','request.mode === \'navigate\'','SKIP_WAITING','caches.delete','notificationclick','showNotification']) assert.ok(sw.includes(token),token);
   const appFiles=['./','./index.html','./assets/styles/app.css','./assets/icons/today-care.svg','./data/recipes.js','./data/stage4-recipes-v2.js','./data/stage4-recipes-v2-rows.js','./src/app.js','./src/features/growth/latest-summary.js','./src/features/meals/actual-meal.js','./src/features/meals/recipe-details.js','./src/features/migration/v2.js','./src/ui/daily-trends.js','./manifest.webmanifest'];
   for(const file of appFiles) assert.ok(sw.includes(JSON.stringify(file)),file);
@@ -37,7 +37,7 @@ test('service worker activation deletes only obsolete caches owned by this appli
     location:{origin:'https://example.test'}
   };
   const caches={
-    keys:async()=>['baby-growth-v1-20260720-r44','baby-growth-v1-20260720-r45','other-app-cache'],
+    keys:async()=>['baby-growth-v1-20260720-r44','baby-growth-v1-20260720-r50','other-app-cache'],
     delete:async key=>{deleted.push(key); return true}
   };
   vm.runInNewContext(await readFile('service-worker.js','utf8'),{self,caches,URL});
@@ -62,7 +62,7 @@ test('service worker reads only the current application cache', async () => {
     clients:{},location:{origin:'https://example.test'}
   };
   const caches={
-    open:async name=>{assert.equal(name,'baby-growth-v1-20260720-r45'); return activeCache},
+    open:async name=>{assert.equal(name,'baby-growth-v1-20260720-r50'); return activeCache},
     match:async()=>{globalReads++; return {source:'other-cache'}}
   };
   const fetch=async request=>{if(request.mode==='navigate')throw new Error('offline'); return networkResponse};
