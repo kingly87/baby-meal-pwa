@@ -1,6 +1,18 @@
 import {buildAiDiaryPayload} from './writer.js';
 export const AI_CONFIG_KEY='baby-diary-ai-device-v1';
 const sessionKey='baby-diary-ai-session-v1';
+const NAME_MARKER='【宝宝称呼】';
+function applyLocalName(draft,babyName){
+  const name=String(babyName||'').trim().slice(0,40)||'宝宝';
+  const replace=text=>text.replaceAll(NAME_MARKER,()=>name);
+  let title=replace(draft.title),body=replace(draft.body);
+  if(name!=='宝宝'&&!title.includes(name)&&!body.includes(name)){
+    title=title.startsWith('宝宝')?name+title.slice(2):name+' · '+title;
+  }
+  if(title.length>120)title=title.slice(0,120);
+  if(body.length>3000)throw new Error('AI 日记字数过长，原稿保留。');
+  return {title,body};
+}
 export function validateAiConfig(value){
   const endpoint=new URL(value?.endpoint||'');
   if(endpoint.protocol!=='https:'||endpoint.username||endpoint.password||endpoint.search||endpoint.hash||endpoint.pathname!=='/api/diary')throw new Error('请输入以 /api/diary 结尾的 HTTPS 日记服务地址');
@@ -28,9 +40,9 @@ export function saveAiConfig(value,storage,legacy){
 }
 export async function generateAiDiary(facts,{style,confirm=globalThis.confirm,config=readAiConfig(),fetcher=globalThis.fetch}={}){
   if(!config)throw new Error('请先在「文风与更多」配置 AI 日记服务地址和访问码。');
-  const payload=buildAiDiaryPayload(facts,{style});
+  const payload={...buildAiDiaryPayload(facts,{style}),localNamePlaceholder:true};
   const normalized=validateAiConfig(config);
-  if(!confirm('是否将下列时间线发送给日记服务（Cloudflare）及阿里云百炼 Qwen 生成草稿？不发送完整备份、照片、生日、宝宝ID或姓名字段。请检查食物名称中没有私人信息。\n服务地址：'+normalized.endpoint+'\n\n'+payload.lines.join('\n')))return null;
+  if(!confirm('是否将下列时间线发送给日记服务（Cloudflare）及阿里云百炼 Qwen 生成草稿？不发送完整备份、照片、生日、宝宝ID或姓名字段。宝宝称呼仅在本机替换。请检查食物名称中没有私人信息。\n服务地址：'+normalized.endpoint+'\n\n'+payload.lines.join('\n')))return null;
   let response;
   try{response=await fetcher(normalized.endpoint,{method:'POST',redirect:'error',credentials:'omit',headers:{'Content-Type':'application/json','Authorization':'Bearer '+normalized.token},body:JSON.stringify(payload),signal:AbortSignal.timeout(45000)})}
   catch{throw new Error('AI 服务暂时无法连接，草稿未变更。')}
@@ -57,7 +69,7 @@ export async function generateAiDiary(facts,{style,confirm=globalThis.confirm,co
       const reason=Object.hasOwn(reasons,error)?reasons[error]:'草稿未通过检查';
       const failure=new Error('AI '+reason+'，原稿保留。');
       if(['question_check','scene_check','amount_check','time_check','order_check'].includes(error)&&typeof review?.title==='string'&&typeof review?.body==='string'&&review.title.trim()&&review.body.trim()&&review.title.length<=120&&review.body.length<=3000){
-        failure.review={title:review.title,body:review.body};
+        failure.review=applyLocalName(review,facts.babyName);
       }
       throw failure;
     }
@@ -68,5 +80,5 @@ export async function generateAiDiary(facts,{style,confirm=globalThis.confirm,co
   }
   const draft=await response.json();
   if(!draft||typeof draft.title!=='string'||typeof draft.body!=='string'||!draft.title.trim()||!draft.body.trim()||draft.title.length>120||draft.body.length>3000)throw new Error('AI 返回格式异常，原稿保留。');
-  return {title:draft.title,body:draft.body,style};
+  return {...applyLocalName(draft,facts.babyName),style};
 }

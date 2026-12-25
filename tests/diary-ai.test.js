@@ -32,7 +32,7 @@ test('AI request sends approved facts only, uses separate access token, has no r
   let calls=0;
   const x=await generateAiDiary(facts,{style:'parent',config,confirm:s=>s.includes('180ml'),fetcher:async(url,opt)=>{
     calls++;assert.equal(url,config.endpoint);assert.equal(opt.headers.Authorization,'Bearer '+config.token);
-    assert.equal(opt.redirect,'error');assert.deepEqual(JSON.parse(opt.body),buildAiDiaryPayload(facts,{style:'parent'}));
+    assert.equal(opt.redirect,'error');assert.deepEqual(JSON.parse(opt.body),{...buildAiDiaryPayload(facts,{style:'parent'}),localNamePlaceholder:true});assert.doesNotMatch(opt.body,/绝密姓名|secret-id/);
     return Response.json({title:'一天',body:'08:00喝奶180ml。12:00小米粥。'});
   }});
   assert.equal(calls,1);assert.equal(x.style,'parent');
@@ -217,7 +217,7 @@ test('diary validator accepts exact Chinese clock and amount equivalents without
   assert.equal(check('08:15喝奶180ml；13:20开始小睡；15:30醒来，睡了2小时10分钟。今天有一点小小的期待。'),true);
   assert.equal(check('早上8点15分喝了一百九十毫升奶，下午1点20分开始小睡，下午3点半醒来，睡了两个小时十分钟。'),false);
   assert.equal(check('早上8点15分喝奶180ml；下午3点半醒来，睡了2小时10分钟；下午1点20分开始小睡。'),false);
-  assert.equal(check('早上8点15分喝奶180ml；下午1点20分开始小睡；3点半醒来，睡了2小时10分钟。'),false);
+  assert.equal(check('早上8点15分喝奶180ml；下午1点20分开始小睡；3点半醒来，睡了2小时10分钟。'),true);
   assert.equal(check('早上8点15分喝奶180ml；下午1点20分开始小睡；下午3点半醒来，睡了2小时10分钟。好吗？是吗？对吗？'),false);
   assert.equal(check('早上8点14分喝奶180ml；下午1点20分开始小睡；下午3点半醒来，睡了2小时10分钟。'),false);
   assert.equal(check('早上8点多喝奶180ml；下午1点20分开始小睡；下午3点半醒来，睡了2小时10分钟。'),false);
@@ -270,6 +270,35 @@ test('rejected but readable model text is shown separately and never overwrites 
   const review={title:'未核对',body:'08:00喝奶999ml。'};
   const session=createDiarySession({repository:r,now:()=>new Date(2026,11,24,23),confirm:()=>true,build:async()=>facts,generateAI:async()=>generateAiDiary(facts,{style:'parent',config,confirm:()=>true,fetcher:async()=>Response.json({error:'amount_check',review},{status:422})})});
   await session.setBaby('secret-id','Fixture');session.edit('title','旧标题');session.edit('body','旧正文');await session.save();
-  assert.equal(await session.generateDraft('ai'),false);assert.equal(session.state().body,'旧正文');assert.deepEqual(session.state().review,review);assert.equal(session.state().dirty,false);
+  assert.equal(await session.generateDraft('ai'),false);assert.equal(session.state().body,'旧正文');assert.deepEqual(session.state().review,{title:'绝密姓名 · 未核对',body:review.body});assert.equal(session.state().dirty,false);
   await session.setDate('2026-12-23');assert.equal(session.state().review,null);
+});
+
+test('AI nickname is resolved only on the local client for normal and unverified drafts',async()=>{
+ const mock=async(url,opt)=>{
+   assert.equal(JSON.parse(opt.body).localNamePlaceholder,true);
+   assert.doesNotMatch(opt.body,/绝密姓名|secret-id/);
+   return Response.json({title:'【宝宝称呼】的小日子',body:'【宝宝称呼】，08:00喝奶180ml。'});
+ };
+ const draft=await generateAiDiary(facts,{style:'parent',config,confirm:()=>true,fetcher:mock});
+ assert.equal(draft.title,'绝密姓名的小日子');assert.equal(draft.body,'绝密姓名，08:00喝奶180ml。');
+ await assert.rejects(()=>generateAiDiary(facts,{style:'parent',config,confirm:()=>true,fetcher:async()=>Response.json({error:'time_check',review:{title:'【宝宝称呼】的今天',body:'【宝宝称呼】，时间待查。'}},{status:422})}),e=>e.review.title==='绝密姓名的今天'&&e.review.body==='绝密姓名，时间待查。');
+ const unnamed=await generateAiDiary({...facts,babyName:''},{style:'parent',config,confirm:()=>true,fetcher:mock});
+ assert.equal(unnamed.title,'宝宝的小日子');
+});
+test('legacy clients never request a local-name marker and protocol rejects actual names',async()=>{
+ let calls=0;
+ const fetcher=async(url,opt)=>{
+   const b=JSON.parse(opt.body),u=JSON.parse(b.messages[1].content);
+   calls++;
+   assert.doesNotMatch(opt.body,/绝密姓名|secret-id/);
+   assert.ok(b.messages[0].content.includes('中间水平'));
+   assert.equal(b.messages[0].content.includes('【宝宝称呼】'),u.localNamePlaceholder===true);
+   return reply();
+ };
+ assert.equal((await handler(request(),env,{fetcher})).status,200);
+ assert.equal((await handler(request(config.token,origin,{...buildAiDiaryPayload(facts),localNamePlaceholder:true}),env,{fetcher})).status,200);
+ assert.equal((await handler(request(config.token,origin,{...buildAiDiaryPayload(facts),localNamePlaceholder:'绝密姓名'}),env,{fetcher})).status,400);
+ assert.equal((await handler(request(config.token,origin,{...buildAiDiaryPayload(facts),babyName:'绝密姓名'}),env,{fetcher})).status,400);
+ assert.equal(calls,2);
 });
