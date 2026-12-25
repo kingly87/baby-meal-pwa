@@ -4,7 +4,7 @@ export const SYSTEM='你是中文成长日记写手。用父母写给宝宝的�
 const styles={parent:'父母对宝宝说话',baby:'宝宝第一人称',storybook:'温柔绘本叙述'};
 const json=(status,data,headers={})=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store',...headers}});
 export function validatePayload(value){
-  if(!value||Object.keys(value).sort().join(',')!=='lines,style'||!Object.hasOwn(styles,value.style)||!Array.isArray(value.lines)||!value.lines.length||value.lines.length>60||value.lines.some(x=>typeof x!=='string'||!x.trim()||x.length>400)||value.lines.join('\n').length>5000)throw new Error('invalid');
+  if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).sort().join(',')!=='lines,style'||!Object.hasOwn(styles,value.style)||!Array.isArray(value.lines)||!value.lines.length||value.lines.length>60||value.lines.some(x=>typeof x!=='string'||!x.trim()||x.length>400)||value.lines.join('\n').length>5000)throw new Error('invalid');
   return {style:value.style,lines:value.lines};
 }
 export function validateDraft(value,lines){
@@ -29,22 +29,50 @@ export function validateDraft(value,lines){
   return true;
 }
 async function sameSecret(incoming,expected){
-  if(typeof expected!=='string'||expected.length<24||typeof incoming!=='string')return false;
+  if(typeof expected!=='string'||expected.length<24||expected.length>200||typeof incoming!=='string'||incoming.length<24||incoming.length>200)return false;
   const enc=new TextEncoder();
   const [a,b]=await Promise.all([crypto.subtle.digest('SHA-256',enc.encode(incoming)),crypto.subtle.digest('SHA-256',enc.encode(expected))]);
   const aa=new Uint8Array(a),bb=new Uint8Array(b);let diff=0;
   for(let i=0;i<aa.length;i++)diff|=aa[i]^bb[i];
   return diff===0;
 }
+// IP-derived keys are pseudonymous, not anonymous: only the keyed digest is passed
+// to Cloudflare's approximate per-location limiter. Never log the header or digest.
+async function checkRequestRate(request,env){
+  const ip=request.headers.get('CF-Connecting-IP')?.toLowerCase();
+  const secret=env.RATE_LIMIT_KEY_SECRET;
+  if(!ip||!/^[0-9a-f:.]{1,45}$/.test(ip)||typeof secret!=='string'||secret.length<32||secret.length>1024||typeof env.DIARY_POST_LIMITER?.limit!=='function')throw new Error('rate_limit_unavailable');
+  const enc=new TextEncoder();
+  const key=await crypto.subtle.importKey('raw',enc.encode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  const digest=await crypto.subtle.sign('HMAC',key,enc.encode('diary-post-v1:'+ip));
+  const hex=Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('');
+  const result=await env.DIARY_POST_LIMITER.limit({key:'diary-post-v1:'+hex});
+  if(typeof result?.success!=='boolean')throw new Error('rate_limit_unavailable');
+  return result.success;
+}
 export async function handler(request,env,{fetcher=fetch}={}){
   const origin=request.headers.get('Origin');
   const allowed=(env.APP_ORIGINS||'').split(',').map(s=>s.trim()).filter(Boolean);
   if(!origin||!allowed.includes(origin))return json(403,{error:'origin'});
-  const cors={'Access-Control-Allow-Origin':origin,'Vary':'Origin','Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'Authorization, Content-Type'};
-  if(request.method==='OPTIONS')return new Response(null,{status:204,headers:cors});
-  if(request.method!=='POST'||new URL(request.url).pathname!=='/api/diary')return json(404,{error:'not_found'},cors);
-  if(!await sameSecret(request.headers.get('Authorization')?.replace(/^Bearer /,''),env.DIARY_ACCESS_TOKEN))return json(403,{error:'access'},cors);
+  const cors={'Access-Control-Allow-Origin':origin,'Vary':'Origin','Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'Authorization, Content-Type','Access-Control-Expose-Headers':'Retry-After'};
+  if(new URL(request.url).pathname!=='/api/diary')return json(404,{error:'not_found'},cors);
+  if(request.method==='OPTIONS'){
+    if(request.headers.get('Access-Control-Request-Method')!=='POST')return json(405,{error:'method'},cors);
+    return new Response(null,{status:204,headers:{...cors,'Cache-Control':'no-store'}});
+  }
+  if(request.method!=='POST')return json(404,{error:'not_found'},cors);
+  // Cheap route/origin checks are not authentication. Limit all eligible POSTs
+  // before checking the access token, reading the body or touching durable quota.
+  try{
+    if(!await checkRequestRate(request,env))return json(429,{error:'rate_limited'},{...cors,'Retry-After':'60'});
+  }catch{return json(503,{error:'rate_limit_unavailable'},cors)}
+  const authorization=request.headers.get('Authorization')||'';
+  const bearer=authorization.length>=31&&authorization.length<=207&&/^Bearer /i.test(authorization)?authorization.slice(7):null;
+  try{
+    if(!await sameSecret(bearer,env.DIARY_ACCESS_TOKEN))return json(403,{error:'access'},cors);
+  }catch{return json(503,{error:'access_unavailable'},cors)}
   if(!env.DASHSCOPE_API_KEY||!env.QUOTA)return json(503,{error:'not_configured'},cors);
+  if(request.headers.get('Content-Type')?.split(';',1)[0].trim().toLowerCase()!=='application/json')return json(415,{error:'content_type'},cors);
   let payload;
   try{
     const length=Number(request.headers.get('Content-Length')||0);

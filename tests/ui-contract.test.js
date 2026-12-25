@@ -601,7 +601,7 @@ test('settings page exposes a shrinkable mobile-safe content scope',async()=>{
 
 test('settings backup copy states the supported schema and compatible legacy fields',()=>{
   const html=settingsView({baby:{id:'baby-1'},babies:[]});
-  assert.match(html,/仅支持宝宝成长助手 V1 备份；旧版菜单和作息字段会兼容导入。/);
+  assert.match(html,/支持原宝宝成长助手 V1 和小小日子 V2 备份；旧版菜单和作息字段会兼容导入。/);
   assert.doesNotMatch(html,/V1 不支持旧版备份/);
 });
 

@@ -1,5 +1,6 @@
 import { localDateKey } from '../../core/dates.js';
 import { createDefaultTemplate } from '../schedule/template.js';
+import { isValidAdCount } from '../records/records.js';
 
 const STORES = [
   'dailyRecords', 'sleepSessions', 'weeklyMenus', 'growthMeasurements',
@@ -255,13 +256,16 @@ export async function buildDiaryFacts(repository, { babyId, date, now = new Date
   for (const item of data.dailyRecords) {
     if (!number(item.value)) continue;
     const kind = item.type === 'toilet' ? 'stool' : item.type;
-    const labels = { milk: '喝奶', water: '喝水', stool: '便便', urine: '尿尿' };
+    const labels = { milk: '喝奶', water: '喝水', stool: '便便', urine: '尿尿', ad: '维生素 AD' };
     if (!Object.hasOwn(labels, kind)) continue;
     const elimination = kind === 'stool' || kind === 'urine';
-    const unit = elimination ? '次' : 'ml';
-    if ((elimination && !Number.isInteger(item.value)) || (clean(item.unit) && item.unit !== unit)) continue;
+    const count=elimination||kind==='ad';
+    const unit = count ? '次' : 'ml';
+    if ((elimination && !Number.isInteger(item.value)) || (kind==='ad'&&(!isValidAdCount(item.value)||occurrence(item.occurredAt)?.time==null)) || (clean(item.unit) && item.unit !== unit)) continue;
+    // Supplements, like elimination observations, remain private source evidence only.
+    // They are never automatically included in storyContext or the AI projection.
     add(kind, `dailyRecords:${item.id}`, item.occurredAt, `${labels[kind]} ${item.value} ${unit}`,
-      noted('', item.note), elimination || item.private === true || Boolean(clean(item.note)));
+      noted('', item.note), count || item.private === true || Boolean(clean(item.note)));
   }
 
   for (const item of data.sleepSessions) {

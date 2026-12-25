@@ -43,8 +43,8 @@ test('AI failure or cancellation preserves edited and saved history',async()=>{
   await session.setBaby('secret-id','宝宝');session.edit('title','旧标题');session.edit('body','旧正文');await session.save();
   assert.equal(await session.generateDraft('ai'),false);assert.equal(session.state().body,'旧正文');assert.equal(session.state().dirty,false);
 });
-const env={APP_ORIGINS:origin,DIARY_ACCESS_TOKEN:config.token,DASHSCOPE_API_KEY:'synthetic-test-key',QUOTA:{idFromName:()=>1,get:()=>({fetch:async()=>new Response('{}',{status:200})})}};
-const request=(token=config.token,from=origin,payload=buildAiDiaryPayload(facts))=>new Request(config.endpoint,{method:'POST',headers:{Origin:from,Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(payload)});
+const env={APP_ORIGINS:origin,DIARY_ACCESS_TOKEN:config.token,DASHSCOPE_API_KEY:'synthetic-test-key',RATE_LIMIT_KEY_SECRET:'fixture-only-rate-limit-hmac-secret-12345678',DIARY_POST_LIMITER:{limit:async()=>({success:true})},QUOTA:{idFromName:()=>1,get:()=>({fetch:async()=>new Response('{}',{status:200})})}};
+const request=(token=config.token,from=origin,payload=buildAiDiaryPayload(facts))=>new Request(config.endpoint,{method:'POST',headers:{Origin:from,Authorization:'Bearer '+token,'Content-Type':'application/json','CF-Connecting-IP':'192.0.2.3'},body:JSON.stringify(payload)});
 const reply=(body='08:00喝奶180ml。12:00吃了小米粥，记录份量80g。')=>Response.json({choices:[{finish_reason:'stop',message:{content:JSON.stringify({title:'小小日子',body})}}]});
 test('gateway blocks unauthorized origin/token and extra data before upstream',async()=>{
   let calls=0;
@@ -85,4 +85,126 @@ test('gateway rejects invented concrete scenes and validates whole-hour duration
   assert.equal(validateDraft({title:'一天',body:'08:00结束夜睡，睡了10小时。09:00喝奶180ml。'},facts),true);
   assert.equal(validateDraft({title:'一天',body:'08:00结束夜睡，睡了9小时。09:00喝奶180ml。'},facts),false);
   assert.equal(validateDraft({title:'一天',body:'08:00结束夜睡，睡了10个小时。09:00喝奶180ml。你坐在餐椅里。'},facts),false);
+});
+test('gateway rate limiter blocks repeated eligible POSTs before auth, body, quota or upstream; HMAC key ignores spoofable forwarding headers',async()=>{
+  let quota=0,upstream=0;
+  const keys=[];
+  const guarded={...env,DIARY_POST_LIMITER:{limit:async({key})=>{keys.push(key);return {success:keys.length===1}}},QUOTA:{idFromName:()=>{quota++;return 1},get:()=>({fetch:async()=>new Response('{}',{status:200})})}};
+  const fetcher=async()=>{upstream++;return reply()};
+  const first=request('bad');
+  first.headers.set('X-Forwarded-For','127.0.0.1');
+  assert.equal((await handler(first,guarded,{fetcher})).status,403);
+  const second=request();
+  second.headers.set('X-Forwarded-For','198.51.100.8');
+  const response=await handler(second,guarded,{fetcher});
+  assert.equal(response.status,429);
+  assert.deepEqual(await response.json(),{error:'rate_limited'});
+  assert.equal(response.headers.get('Retry-After'),'60');
+  assert.match(response.headers.get('Access-Control-Expose-Headers'),/Retry-After/i);
+  assert.equal(response.headers.get('Cache-Control'),'no-store');
+  assert.equal(keys.length,2);assert.equal(keys[0],keys[1]);
+  assert.match(keys[0],/^diary-post-v1:[a-f0-9]{64}$/);
+  assert.ok(!keys[0].includes('192.0.2.3')&&!keys[0].includes(config.token));
+  assert.equal(quota,0);assert.equal(upstream,0);
+});
+
+test('rate-limit keys are stable but separate distinct addresses and independent of the bearer token',async()=>{
+  let keys=[];
+  const guarded={...env,DIARY_POST_LIMITER:{limit:async({key})=>{keys.push(key);return {success:true}}}};
+  const deny=async()=>{assert.fail('must not reach upstream with wrong token')};
+  for(const [ip,token] of [['2001:db8::1','bad'],['2001:DB8::1','other-invalid-token'],['2001:db8::2','bad']]){
+    const req=request(token);req.headers.set('CF-Connecting-IP',ip);
+    assert.equal((await handler(req,guarded,{fetcher:deny})).status,403);
+  }
+  assert.equal(keys[0],keys[1]);assert.notEqual(keys[1],keys[2]);
+});
+
+test('missing limiter, invalid result, missing edge IP or invalid secret fail closed without consuming diary quota',async()=>{
+  let quota=0,upstream=0;
+  const guarded={...env,QUOTA:{idFromName:()=>{quota++;return 1},get:()=>({fetch:async()=>new Response('{}',{status:200})})}};
+  const fetcher=async()=>{upstream++;return reply()};
+  for(const DIARY_POST_LIMITER of [undefined,{limit:async()=>{throw new Error('secret failure')}} ,{limit:async()=>({success:'true'})}]){
+    const response=await handler(request(),{...guarded,DIARY_POST_LIMITER},{fetcher});
+    assert.equal(response.status,503);assert.deepEqual(await response.json(),{error:'rate_limit_unavailable'});
+  }
+  const noIp=request();noIp.headers.delete('CF-Connecting-IP');noIp.headers.set('X-Forwarded-For','192.0.2.3');
+  assert.equal((await handler(noIp,guarded,{fetcher})).status,503);
+  const malformedIp=request();malformedIp.headers.set('CF-Connecting-IP','192.0.2.3, 198.51.100.8');
+  assert.equal((await handler(malformedIp,guarded,{fetcher})).status,503);
+  assert.equal((await handler(request(),{...guarded,RATE_LIMIT_KEY_SECRET:''},{fetcher})).status,503);
+  assert.equal(quota,0);assert.equal(upstream,0);
+});
+
+test('only correct-route POSTs can enter rate gate; valid CORS preflight and wrong path cannot consume quota',async()=>{
+  let limiter=0,quota=0,upstream=0;
+  const guarded={...env,DIARY_POST_LIMITER:{limit:async()=>{limiter++;return {success:true}}},QUOTA:{idFromName:()=>{quota++;return 1},get:()=>({fetch:async()=>new Response('{}',{status:200})})}};
+  const fetcher=async()=>{upstream++;return reply()};
+  const options=(url,method='POST')=>new Request(url,{method:'OPTIONS',headers:{Origin:origin,'Access-Control-Request-Method':method,'Access-Control-Request-Headers':'authorization,content-type'}});
+  const preflight=await handler(options(config.endpoint),guarded,{fetcher});
+  assert.equal(preflight.status,204);assert.equal(preflight.headers.get('Access-Control-Allow-Origin'),origin);
+  assert.equal((await handler(options('https://worker.example/unknown'),guarded,{fetcher})).status,404);
+  assert.equal((await handler(options(config.endpoint,'DELETE'),guarded,{fetcher})).status,405);
+  assert.equal((await handler(request(config.token,'https://evil.test'),guarded,{fetcher})).status,403);
+  assert.equal((await handler(new Request(config.endpoint,{headers:{Origin:origin}}),guarded,{fetcher})).status,404);
+  assert.equal(limiter,0);assert.equal(quota,0);assert.equal(upstream,0);
+});
+
+test('no raw token authentication, reject wrong media type or oversized body without consuming quota',async()=>{
+  let quota=0,upstream=0;
+  const guarded={...env,QUOTA:{idFromName:()=>{quota++;return 1},get:()=>({fetch:async()=>new Response('{}',{status:200})})}};
+  const fetcher=async()=>{upstream++;return reply()};
+  const raw=request();raw.headers.set('Authorization',config.token);
+  assert.equal((await handler(raw,guarded,{fetcher})).status,403);
+  const oversizedBearer=request('x'.repeat(201));
+  assert.equal((await handler(oversizedBearer,guarded,{fetcher})).status,403);
+  const media=request();media.headers.set('Content-Type','text/plain');
+  assert.equal((await handler(media,guarded,{fetcher})).status,415);
+  const huge=request(config.token,origin,{style:'parent',lines:['x'.repeat(31000)]});
+  assert.equal((await handler(huge,guarded,{fetcher})).status,413);
+  assert.equal(quota,0);assert.equal(upstream,0);
+});
+
+test('concurrent authorized calls still obey serialized durable quota; denied requests never consume a slot',async()=>{
+  const data=new Map();
+  let queue=Promise.resolve();
+  // Simulates the real Durable Object storage.transaction serialization. No network.
+  const q=new DiaryQuota({storage:{transaction:fn=>{
+    const next=queue.then(()=>fn({get:async k=>data.get(k),put:async(k,v)=>data.set(k,v)}));
+    queue=next.catch(()=>{});return next;
+  }}});
+  let upstream=0;
+  const guarded={...env,QUOTA:{idFromName:()=>1,get:()=>({fetch:(url,init)=>q.fetch(new Request(url,init))})}};
+  const fetcher=async()=>{upstream++;return reply()};
+  const result=await Promise.all([handler(request('bad'),guarded,{fetcher}),...Array.from({length:6},()=>handler(request(),guarded,{fetcher}))]);
+  assert.equal(result[0].status,403);
+  assert.equal(result.filter(r=>r.status===200).length,3);
+  assert.equal(result.filter(r=>r.status===429).length,3);
+  assert.equal(upstream,3);assert.equal(data.get('total'),3);
+});
+
+test('durable quota preserves month and lifetime caps without reset bypass',async()=>{
+  const period=new Date().toISOString().slice(0,7);
+  const data=new Map([['month',{key:period,count:60}],['total',62]]);
+  const q=new DiaryQuota({storage:{transaction:fn=>fn({get:async k=>data.get(k),put:async(k,v)=>data.set(k,v)})}});
+  const reserve=()=>q.fetch(new Request('https://quota.internal/reserve',{method:'POST'}));
+  assert.equal((await reserve()).status,429);
+  assert.equal(data.get('total'),62);
+  data.set('month',{key:'1900-01',count:60});data.set('total',180);
+  assert.equal((await reserve()).status,429);
+  assert.equal(data.get('total'),180);
+});
+
+test('AI client reports gateway rate limiting, quota exhaustion, provider throttling, and fails closed without automatic retry',async()=>{
+  let calls=0;
+  for(const [status,error,pattern] of [
+    [429,'rate_limited',/请求过于频繁/],
+    [429,'quota',/额度已用完/],
+    [429,'provider_limit',/模型服务暂时限流/],
+    [429,'untrusted text',/请求暂时受限/],
+    [503,'rate_limit_unavailable',/安全检查暂不可用/]
+  ]){
+    await assert.rejects(()=>generateAiDiary(facts,{style:'parent',config,confirm:()=>true,fetcher:async()=>{calls++;return Response.json({error},{status})}}),pattern);
+  }
+  await assert.rejects(()=>generateAiDiary(facts,{style:'parent',config,confirm:()=>true,fetcher:async()=>{calls++;return new Response('not JSON',{status:429})}}),/请求暂时受限/);
+  assert.equal(calls,6);
 });

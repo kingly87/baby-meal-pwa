@@ -1,4 +1,13 @@
+// AD is an actual count record (not a dose amount, recommendation or inferred event).
+export function isValidAdCount(value) { return Number.isSafeInteger(value) && value > 0; }
+function readAdCount(value) {
+  const parsed=typeof value==='number'?value:typeof value==='string'&&/^\d+$/.test(value.trim())?Number(value):NaN;
+  if(!isValidAdCount(parsed))throw new Error('记录次数必须为正整数');
+  return parsed;
+}
+
 export function createNumericRecord(input, createId = () => crypto.randomUUID()) {
+  if(input.type==='ad')return createCountRecord({...input,count:readAdCount(input.value)},createId);
   const value = Number(input.value);
   if (!Number.isFinite(value)) throw new Error('请输入有效数值');
   if (value < 0) throw new Error('记录数值不能为负数');
@@ -8,14 +17,14 @@ export function createNumericRecord(input, createId = () => crypto.randomUUID())
 }
 
 export function createCountRecord(input, createId = () => crypto.randomUUID()) {
-  if (!['stool','urine'].includes(input?.type)) throw new Error('记录类型只允许便便或尿尿');
+  if (!['stool','urine','ad'].includes(input?.type)) throw new Error('记录类型只允许便便、尿尿或维生素 AD');
   if (!input.babyId) throw new Error('记录缺少宝宝');
-  const occurredAt = new Date(input.occurredAt);
+  const occurredAt = input.type==='ad'&&!(input.occurredAt instanceof Date)?parseDailyRecordTime(input.occurredAt):new Date(input.occurredAt);
   if (Number.isNaN(occurredAt.getTime())) throw new Error('记录时间无效');
-  const value = input.count === undefined ? 1 : Number(input.count);
+  const value = input.count===undefined?1:input.type==='ad'?readAdCount(input.count):Number(input.count);
   if (!Number.isInteger(value) || value <= 0) throw new Error('记录次数必须为正整数');
   const now = new Date().toISOString();
-  return { id:createId(), babyId:input.babyId, type:input.type, value, unit:'次', occurredAt:occurredAt.toISOString(), note:String(input.note || '').trim(), createdAt:now, updatedAt:now };
+  return { id:createId(), babyId:input.babyId, type:input.type, value, unit:'次', occurredAt:occurredAt.toISOString(), note:String(input.note || '').trim(), createdAt:now, updatedAt:now, ...(input.type==='ad'?{private:true}:{}) };
 }
 
 export async function persistCountRecord(repository, input, createId, now = () => new Date()) {
@@ -52,8 +61,8 @@ export async function updateDailyRecord(repository, patch, now = () => new Date(
       const settings=await tx.get('appSettings','global');
       if(settings?.activeBabyId&&settings.activeBabyId!==patch.expectedActiveBabyId)throw new Error('当前宝宝已切换，请重新打开记录');
     }
-    const countType=['stool','urine'].includes(item.type);
-    const value=Number(patch.value);
+    const countType=['stool','urine','ad'].includes(item.type);
+    const value=item.type==='ad'?readAdCount(patch.value):Number(patch.value);
     if(patch.value==null||String(patch.value).trim()===''||!Number.isFinite(value))throw new Error('请输入有效数值');
     if(countType&&(!Number.isInteger(value)||value<=0))throw new Error('记录次数必须为正整数');
     if(!countType&&value<0)throw new Error('记录数值不能为负数');
@@ -63,7 +72,7 @@ export async function updateDailyRecord(repository, patch, now = () => new Date(
     if(occurredDate.getTime()>currentTime.getTime())throw new Error('发生时间不能晚于当前时间');
     // Unchanged minute input retains the source's exact time including seconds.
     const occurredAt=patch.occurredAt===undefined?item.occurredAt:occurredDate.toISOString();
-    const updated={...item,value,occurredAt,note:String(patch.note??item.note??'').trim(),updatedAt:currentTime.toISOString()};
+    const updated={...item,value,occurredAt,note:String(patch.note??item.note??'').trim(),updatedAt:currentTime.toISOString(),...(item.type==='ad'?{unit:'次',private:true}:{})};
     await tx.put('dailyRecords',updated);
     return updated;
   });

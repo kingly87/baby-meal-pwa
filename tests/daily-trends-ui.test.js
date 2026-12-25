@@ -111,3 +111,10 @@ test('styles readable value labels, seven-day fitting and explicit horizontal sc
   assert.equal((css.match(/\.trend-chart\{/g)||[]).length,2);
   assert.doesNotMatch(css,/--trend-count|grid-template-rows:1fr 22px|\.trend-date-placeholder/);
 });
+
+test('value labels always have their own row above all bar tracks',()=>{
+ const html=dailyTrendChart({...model,days:14,points:[{date:'2026-08-01',value:480,hasData:true},{date:'2026-08-02',value:240,hasData:true},{date:'2026-08-03',value:0,hasData:false}]});
+ const labels=[...html.matchAll(/class="trend-value"[^>]* y="(\d+)"/g)].map(m=>Number(m[1]));
+ const tracks=[...html.matchAll(/class="trend-bar-track"[^>]* y="(\d+)"/g)].map(m=>Number(m[1]));
+ assert.equal(labels.length,3);assert.equal(tracks.length,3);assert.ok(labels.every(y=>y+7<Math.min(...tracks)));
+});

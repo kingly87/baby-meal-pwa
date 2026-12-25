@@ -37,3 +37,16 @@ export async function persistRecipePreference(repository,babyId,rawId,catalog,ac
   return repository.put('foodPreferences',{...next,updatedAt});
 }
 
+
+
+export const MEAL_SLOTS=['breakfast','lunch','dinner'];
+export function validateMealPlan(plan){
+  if(!plan||typeof plan!=='object'||!Number.isInteger(plan.milkCount)||plan.milkCount<0||plan.milkCount>12||!Array.isArray(plan.mealTypes)||!plan.mealTypes.length||plan.mealTypes.some(slot=>!MEAL_SLOTS.includes(slot))||new Set(plan.mealTypes).size!==plan.mealTypes.length)throw new Error('请选择至少一顿辅食，奶餐次数须为 0–12 的整数');
+  return {milkCount:plan.milkCount,mealTypes:MEAL_SLOTS.filter(slot=>plan.mealTypes.includes(slot))};
+}
+export function resolveMealPlan(preferences={},supported=MEAL_SLOTS){
+  const plan=validateMealPlan(preferences.mealPlan??{milkCount:2,mealTypes:supported});
+  if(plan.mealTypes.some(slot=>!supported.includes(slot)))throw new Error('当前阶段不支持已选餐次，请先调整餐次设置');
+  return plan;
+}
+export function isValidMealPlan(plan){try{validateMealPlan(plan);return true}catch{return false}}

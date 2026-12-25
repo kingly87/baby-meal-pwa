@@ -169,7 +169,7 @@ export function diaryView(state,{today=localDateKey()}={}){
   const firstAction=!hasStory&&!editing?`<button id="diary-generate" type="button" class="button diary-main"${locked}>本地模板</button><button id="diary-edit" class="button diary-outline" type="button"${locked}>自己写</button>`:'';
   const story=editing
     ?`<div class="diary-editor"><label for="diary-entry-title">标题</label><input id="diary-entry-title" type="text" value="${esc(state.title)}" placeholder="给今天起一个名字"${locked}><label for="diary-body">正文</label><textarea id="diary-body" rows="8" placeholder="写下值得记住的小事…"${locked}>${esc(state.body)}</textarea></div>`
-    :hasStory?`<h3 id="diary-story-title" class="diary-story-title" tabindex="-1">${esc(state.title||'无标题')}</h3><div id="diary-story-body" class="diary-story-body">${esc(state.body)}</div>`
+    :hasStory?`<header class="diary-story-cover"><h3 id="diary-story-title" class="diary-story-title" tabindex="-1">${esc(state.title||'无标题')}</h3></header><div id="diary-story-body" class="diary-story-body">${esc(state.body)}</div>`
     :`<div class="diary-blank"><span class="diary-blank-mark" aria-hidden="true">✳</span><h3>每一天，都值得记下</h3><p>把日常里的小事，写成属于这一天的回忆。</p></div>`;
   const moreGenerate=hasStory||editing?`<button id="diary-generate" type="button" class="button diary-outline"${locked}>重新生成本地草稿</button>`:'';
   const editAction=hasStory&&!editing?`<button id="diary-edit" type="button" class="button diary-outline"${locked}>编辑日记</button>`:editing?`<button id="diary-preview" type="button" class="button diary-outline"${locked}>预览日记</button>`:'';

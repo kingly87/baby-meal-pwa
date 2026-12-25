@@ -1,6 +1,7 @@
 import { localDateKey } from '../../core/dates.js';
+import { isValidAdCount, parseDailyRecordTime } from '../records/records.js';
 
-const METRICS={sleep:{unit:'小时'},milk:{unit:'ml'},stool:{unit:'次'},urine:{unit:'次'}};
+const METRICS={sleep:{unit:'小时'},milk:{unit:'ml'},stool:{unit:'次'},urine:{unit:'次'},ad:{unit:'次'}};
 const RANGES=new Set([7,14,30]);
 
 function localDay(dateKey){
@@ -41,12 +42,15 @@ function recordTotals(records,metric,keys,nowMs){
   const totals=new Map(keys.map(key=>[key,{value:0,hasData:false}]));
   for(const record of uniqueById(records)){
     if(record.type!==metric)continue;
-    const occurredMs=new Date(record.occurredAt).getTime();
+    let occurredMs;
+    try{occurredMs=(metric==='ad'?parseDailyRecordTime(record.occurredAt):new Date(record.occurredAt)).getTime()}
+    catch{continue}
     if(!Number.isFinite(occurredMs)||occurredMs>nowMs)continue;
     const key=localDateKey(new Date(occurredMs)),point=totals.get(key);
     if(!point)continue;
     let value=record.value;
     if(metric==='urine'&&value==null)value=1;
+    if(metric==='ad'&&(!isValidAdCount(value)||record.unit&&record.unit!=='次'))continue;
     if(!finiteNonNegative(value))continue;
     point.value+=value;
     point.hasData=true;

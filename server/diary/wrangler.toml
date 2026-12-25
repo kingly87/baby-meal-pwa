@@ -2,6 +2,8 @@ name = "xiaoxiaorizi-diary-private"
 main = "worker.js"
 compatibility_date = "2026-12-24"
 workers_dev = true
+# Keep the current workers.dev route; do not create additional version/preview URLs.
+preview_urls = false
 
 [vars]
 APP_ORIGINS = "https://kingly87.github.io,http://127.0.0.1:4184"
@@ -16,3 +18,12 @@ class_name = "DiaryQuota"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["DiaryQuota"]
+
+# Confirm this namespace is unused elsewhere in the account before deployment.
+[[ratelimits]]
+name = "DIARY_POST_LIMITER"
+namespace_id = "706220251"
+
+  [ratelimits.simple]
+  limit = 12
+  period = 60
