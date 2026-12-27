@@ -26,7 +26,7 @@ export function diaryId(babyId, date) {
   return `diary:${JSON.stringify([babyId, date])}`;
 }
 
-const STORY_KINDS = new Set(['milk', 'water', 'meal', 'growth', 'tooth', 'new-food', 'sleepStart', 'sleepEnd', 'task']);
+const STORY_KINDS = new Set(['milk', 'water', 'meal', 'growth', 'tooth', 'new-food', 'sleepStart', 'sleepEnd', 'task', 'moment', 'mealMoment']);
 const ENTRY_KEYS = new Set(['kind', 'id', 'occurredAt', 'label', 'detail', 'private']);
 const FACT_KEYS = new Set(['babyId', 'date', 'babyName', 'entries', 'storyContext']);
 const RECORD_KEYS = new Set(['id', 'babyId', 'date', 'title', 'body', 'style', 'facts', 'createdAt', 'updatedAt']);
@@ -71,13 +71,19 @@ function isComparison(comparison, date) {
     && comparison.referenceDate === previousDate(date);
 }
 
+function isMomentEntry(entry) {
+  if (!['moment', 'mealMoment'].includes(entry.kind)) return true;
+  return entry.private === false && entry.id.startsWith('moments:') && entry.id.length > 8 &&
+    (isTimestamp(entry.occurredAt) || isDiaryDate(entry.occurredAt)) && entry.label === (entry.kind === 'mealMoment' ? '餐食随记' : '生活随记') &&
+    Boolean(entry.detail.trim()) && entry.detail.length <= 1000;
+}
 function isStoryContext(value, date) {
   if (!isObject(value) || !hasOnlyKeys(value, CONTEXT_KEYS) || value.version !== 1
     || !Array.isArray(value.events) || !Array.isArray(value.comparisons)) return false;
   const events = Array.from(value.events);
   const comparisons = Array.from(value.comparisons);
   return events.every(entry => isEntry(entry) && hasOnlyKeys(entry, ENTRY_KEYS) && STORY_KINDS.has(entry.kind)
-      && entry.private !== true && onPlausibleDiaryDay(entry.occurredAt, date))
+      && entry.private !== true && isMomentEntry(entry) && onPlausibleDiaryDay(entry.occurredAt, date))
     && new Set(events.map(entry => JSON.stringify([entry.kind, entry.id]))).size === events.length
     && comparisons.every(comparison => isComparison(comparison, date))
     && new Set(comparisons.map(comparison => comparison.kind)).size === comparisons.length;
@@ -86,9 +92,13 @@ function isStoryContext(value, date) {
 function isFacts(value, babyId, date) {
   return isObject(value) && value.babyId === babyId && value.date === date
     && isText(value.babyName) && Array.isArray(value.entries)
-    && Array.from(value.entries).every(isEntry)
+    && Array.from(value.entries).every(entry => isEntry(entry) && isMomentEntry(entry) &&
+      (!['moment','mealMoment'].includes(entry.kind) || onPlausibleDiaryDay(entry.occurredAt, date)))
     && (!Object.hasOwn(value, 'storyContext') || (isStoryContext(value.storyContext, date)
-      && !value.storyContext.events.some(event => value.entries.some(entry => entry.private === true && entry.id === event.id))));
+      && !value.storyContext.events.some(event => value.entries.some(entry => entry.private === true && entry.id === event.id))
+      && value.storyContext.events.filter(event => ['moment','mealMoment'].includes(event.kind)).every(event =>
+        value.entries.some(entry => entry.kind === event.kind && entry.id === event.id && entry.private === false &&
+          entry.occurredAt === event.occurredAt && entry.label === event.label && entry.detail === event.detail))));
 }
 
 function copyEntry(entry) {

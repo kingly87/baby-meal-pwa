@@ -42,7 +42,7 @@ export async function generateAiDiary(facts,{style,confirm=globalThis.confirm,co
   if(!config)throw new Error('请先在「文风与更多」配置 AI 日记服务地址和访问码。');
   const payload={...buildAiDiaryPayload(facts,{style}),localNamePlaceholder:true};
   const normalized=validateAiConfig(config);
-  if(!confirm('是否将下列时间线发送给日记服务（Cloudflare）及阿里云百炼 Qwen 生成草稿？不发送完整备份、照片、生日、宝宝ID或姓名字段。宝宝称呼仅在本机替换。请检查食物名称中没有私人信息。\n服务地址：'+normalized.endpoint+'\n\n'+payload.lines.join('\n')))return null;
+  if(!confirm('是否将下列时间线发送给日记服务（Cloudflare）及阿里云百炼 Qwen 生成草稿？不发送完整备份、照片、生日、宝宝ID或姓名字段。宝宝称呼仅在本机替换。请检查食物名称及已选入日记的随手记文字，不要包含姓名、住址、健康等私人信息。\n服务地址：'+normalized.endpoint+'\n\n'+payload.lines.join('\n')))return null;
   let response;
   try{response=await fetcher(normalized.endpoint,{method:'POST',redirect:'error',credentials:'omit',headers:{'Content-Type':'application/json','Authorization':'Bearer '+normalized.token},body:JSON.stringify(payload),signal:AbortSignal.timeout(45000)})}
   catch{throw new Error('AI 服务暂时无法连接，草稿未变更。')}

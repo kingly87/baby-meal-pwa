@@ -22,3 +22,12 @@ test('chart model requires two valid points', () => {
   const chart=chartModel([{date:'2026-07-20',weight:8},{date:'2026-07-21',weight:8.2}], 'weight');
   assert.equal(chart.ready,true); assert.equal(chart.points.length,2);
 });
+
+test('confirmed moments appear chronologically only for the active baby; private notes stay hidden in the timeline title', () => {
+ const data={moments:[{id:'x',babyId:'b1',occurredAt:'2026-07-20T12:00:00.000Z',text:'合成积木故事',category:'memory'},{id:'p',babyId:'b1',occurredAt:'2026-07-20T13:00:00.000Z',text:'私密原文',category:'private',private:true},{id:'m',babyId:'b1',occurredAt:'2026-07-20T11:00:00.000Z',text:'合成午饭',category:'meal'},{id:'other',babyId:'b2',occurredAt:'2026-07-20T14:00:00.000Z',text:'别的宝宝',category:'memory'}]};
+ const timeline=buildTimeline(data,{babyId:'b1',type:'moment'});
+ assert.deepEqual(timeline.map(row=>row.sourceId),['p','x','m']);
+ assert.equal(timeline[0].title,'私密随手记');
+ assert.match(timeline[1].title,/合成积木故事/);
+ assert.match(timeline[2].title,/实际进食/);
+});

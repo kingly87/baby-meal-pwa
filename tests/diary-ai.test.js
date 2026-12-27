@@ -274,6 +274,24 @@ test('rejected but readable model text is shown separately and never overwrites 
   await session.setDate('2026-12-23');assert.equal(session.state().review,null);
 });
 
+test('natural clock shorthand inherits only current explicit daypart within paragraph',()=>{
+  const lines=['08:12 夜间睡眠结束，昨晚21:42开始','08:50 喝奶 100ml','14:35 开始小睡','17:00 小睡结束','18:10 吃饭','20:16 喝奶 150ml','21:55 夜间睡眠开始'];
+  const body='早上8点12分醒来，昨晚9点42分开始睡。\n\n起床后的8点50分，喝了100ml奶。\n\n下午2点35分开始小睡，直到5点才醒。晚上6点10分吃饭，到了8点16分又喝了150ml奶，最后在9点55分去睡觉。';
+  const check=b=>draftCheckError({title:'测试',body:b},lines);
+  assert.equal(check(body),null);
+  assert.equal(check(body.replace('8点16分','8点17分')),'time_check');
+  assert.equal(check(body.replace('8点16分又','上午8点16分又')),'time_check');
+  assert.equal(check(body.replace('5点才醒','早上5点才醒')),'time_check');
+  assert.equal(check(body.replace('8点16分又','08:16又')),'time_check');
+  assert.equal(check(body.replace('150ml','155ml')),'amount_check');
+  assert.equal(check(body+'真的？好的？是吗？'),'question_check');
+  assert.equal(check(body+'坐上餐椅。'),'scene_check');
+  assert.equal(check(body.replace('最后在9点55分去睡觉。','')),'time_check');
+  assert.equal(check(body.replace('到了8点16分又喝了150ml奶，最后在9点55分去睡觉。','在9点55分去睡觉，之后8点16分又喝了150ml奶。')),'order_check');
+  assert.equal(draftCheckError({title:'测试',body:'晚上6点10分吃饭。\n第二天早上8点50分喝奶100ml。'},['18:10 吃饭','08:50 喝奶100ml']),null);
+  assert.equal(draftCheckError({title:'测试',body:'下午2点35分小睡，直到5点才醒。'},['14:35 开始小睡','05:00 小睡结束']),'time_check');
+});
+
 test('AI nickname is resolved only on the local client for normal and unverified drafts',async()=>{
  const mock=async(url,opt)=>{
    assert.equal(JSON.parse(opt.body).localNamePlaceholder,true);

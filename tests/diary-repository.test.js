@@ -77,7 +77,7 @@ test('manual diary with no observations can be saved and snapshots are independe
   assert.equal((await getDiary(repo,{babyId:'b1',date})).facts.babyName,'Baby b1');
 });
 
-test('old backups restore with empty diary store and preserve original records; v2 round trip preserves diaries', async () => {
+test('old backups restore with empty diary store and preserve original records; current round trip preserves diaries', async () => {
   const old={app:'baby-growth-assistant',schemaVersion:1,exportedAt:t1,data:{babies:[{id:'b1',name:'Baby 1'}],dailyRecords:[{id:'r1',babyId:'b1',type:'milk',value:100,occurredAt:t1}]}};
   const repo=new MemoryRepository();
   assert.equal(previewBackup(old).schemaVersion,1);
@@ -86,9 +86,9 @@ test('old backups restore with empty diary store and preserve original records; 
   assert.deepEqual(await listDiaries(repo,{babyId:'b1'}),[]);
   await saveDiary(repo,input(),{now:()=>t2});
   const backup=await createBackup(repo,()=>t2);
-  assert.equal(backup.schemaVersion,2);
+  assert.equal(backup.schemaVersion,3);
   assert.equal(backup.counts.growthDiaries,1);
-  assert.equal(previewBackup(backup).schemaVersion,2);
+  assert.equal(previewBackup(backup).schemaVersion,3);
   const restored=new MemoryRepository();
   await restoreBackupIntoEmpty(restored,JSON.stringify(backup));
   assert.deepEqual(await restored.exportAll(),await repo.exportAll());
@@ -121,15 +121,15 @@ test('existing baby deletion flow covers the diary store', async () => {
   assert.ok(await getDiary(repo,{babyId:'b2',date}));
 });
 
-test('IndexedDB schema upgrade adds only missing growthDiaries store, preserving old stores',async()=>{
-  const stores=new Map(STORE_NAMES.filter(s=>s!=='growthDiaries').map(name=>[name,[]]));
+test('IndexedDB schema upgrade adds only missing diary and moment stores, preserving old stores',async()=>{
+  const stores=new Map(STORE_NAMES.filter(s=>!['growthDiaries','moments'].includes(s)).map(name=>[name,[]]));
   stores.get('babies').push({id:'b1',name:'Baby 1'});
   const created=[];
   const db={objectStoreNames:{contains:name=>stores.has(name)},createObjectStore(name,{keyPath}){assert.equal(keyPath,'id');created.push(name);stores.set(name,[])}};
-  const indexedDB={open(name,version){assert.equal(name,'babyGrowthAssistantV1');assert.equal(version,2);const request={result:db};queueMicrotask(()=>{request.onupgradeneeded();request.onsuccess();});return request;}};
+  const indexedDB={open(name,version){assert.equal(name,'babyGrowthAssistantV1');assert.equal(version,3);const request={result:db};queueMicrotask(()=>{request.onupgradeneeded();request.onsuccess();});return request;}};
   const repo=new IndexedDbRepository({indexedDB});
   await repo.open();
-  assert.deepEqual(created,['growthDiaries']);
+  assert.deepEqual(created,['growthDiaries','moments','momentMedia']);
   assert.deepEqual(stores.get('babies'),[{id:'b1',name:'Baby 1'}]);
 });
 
@@ -158,13 +158,13 @@ test('story context is an optional independently saved minimal snapshot, with no
   original.facts.storyContext.events[0].label='Mutated';
   saved.facts.storyContext.comparisons[0].current=0;
   assert.deepEqual((await getDiary(repo,{babyId:'b1',date})).facts.storyContext,expected);
-  assert.equal((await createBackup(repo)).schemaVersion,2);
+  assert.equal((await createBackup(repo)).schemaVersion,3);
   const updated=await saveDiary(repo,{...input(),facts:{...input().facts,storyContext:expected}},{now:()=>t2});
   assert.equal(updated.createdAt,t1);
   assert.deepEqual(updated.facts.storyContext,expected);
 });
 
-test('v2 JSON export and restore preserve context as well as an existing no-context diary without rewriting',async()=>{
+test('current JSON export and restore preserve context as well as an existing no-context diary without rewriting',async()=>{
   const repo=makeRepo();
   const old=await saveDiary(repo,input('b2'),{now:()=>t1});
   const fresh=input();fresh.facts.storyContext=storyContext();
@@ -175,7 +175,7 @@ test('v2 JSON export and restore preserve context as well as an existing no-cont
   assert.deepEqual(await getDiary(restored,{babyId:'b1',date}),newlySaved);
   assert.deepEqual(await getDiary(restored,{babyId:'b2',date}),old);
   assert.equal(Object.hasOwn((await getDiary(restored,{babyId:'b2',date})).facts,'storyContext'),false);
-  assert.equal(previewBackup(backup).schemaVersion,2);
+  assert.equal(previewBackup(backup).schemaVersion,3);
   await auditAndMarkV2(restored,()=>t2);
   assert.deepEqual(await getDiary(restored,{babyId:'b2',date}),old);
 });
@@ -227,7 +227,7 @@ test('story evidence dates survive plausible timezone differences but reject out
   draft.facts.storyContext.events[1].occurredAt='2026-12-25T11:59:59Z'; // UTC-12 local end of day
   const saved=await saveDiary(repo,draft);
   assert.deepEqual(saved.facts.storyContext,draft.facts.storyContext);
-  const backup=await createBackup(repo);assert.equal(previewBackup(backup).schemaVersion,2);
+  const backup=await createBackup(repo);assert.equal(previewBackup(backup).schemaVersion,3);
   draft.facts.storyContext.events[1].occurredAt='2026-12-25T12:00:00Z';
   await assert.rejects(saveDiary(repo,draft));
 });

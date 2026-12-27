@@ -1,10 +1,11 @@
 import { localDateKey } from '../../core/dates.js';
 import { createDefaultTemplate } from '../schedule/template.js';
 import { isValidAdCount } from '../records/records.js';
+import { isMomentRecord } from '../moments/repository.js';
 
 const STORES = [
   'dailyRecords', 'sleepSessions', 'weeklyMenus', 'growthMeasurements',
-  'toothRecords', 'newFoodObservations', 'taskInstances', 'reminders'
+  'toothRecords', 'newFoodObservations', 'taskInstances', 'reminders', 'moments'
 ];
 
 const clean = value => typeof value === 'string' ? value.trim() : '';
@@ -183,7 +184,7 @@ function makeStoryContext(data, entries, date, now) {
     if (task.type === 'milk' || task.type === 'meal') {
       hasDirect = entries.some(entry => {
         const time = occurrence(entry.occurredAt)?.time;
-        return entry.kind === task.type && time != null && nearTask(time);
+        return (entry.kind === task.type || (task.type === 'meal' && entry.kind === 'mealMoment')) && time != null && nearTask(time);
       });
     } else if (task.type === 'wake') {
       hasDirect = intervals.some(s => s.row.type === 'night' && s.completed && sameLocalDate(s.end, date));
@@ -219,7 +220,7 @@ function makeStoryContext(data, entries, date, now) {
       comparisons.push({ kind: 'firstMilkRecent', current: milk, reference: median, unit: 'ml', sampleCount: samples.length });
     }
   }
-  return { version: 1, events, comparisons };
+  return { version: 1, events: events.map(event => ({ ...event })), comparisons };
 }
 
 /**
@@ -309,6 +310,25 @@ export async function buildDiaryFacts(repository, { babyId, date, now = new Date
         }
       }
     }
+  }
+
+  // Quick captured moments are confirmed records, never raw model suggestions.
+  // Only a specific opt-in copies the text to the diary snapshot. The original
+  // photograph, media identifiers, filenames and other capture metadata stay
+  // behind the separate local media boundary. A private or unknown category
+  // fails closed even if an imported row incorrectly sets the opt-in flag.
+  for (const item of data.moments) {
+    const at = occurrence(item.occurredAt), note = clean(item.text);
+    if (!isMomentRecord(item) || item.includeInDiary !== true || item.private !== false ||
+        !['memory', 'meal'].includes(item.category) || item.date !== date ||
+        at?.time == null || at.time > currentTime || !note || note.length > 1000) continue;
+    const meal = item.category === 'meal';
+    // A moved backup retains its explicit business day; if the current time
+    // zone maps its UTC stamp to another day we cannot recover the original
+    // wall clock. Preserve the note on the original day without a guessed time.
+    const diaryOccurrence = at.date === date ? item.occurredAt : date;
+    add(meal ? 'mealMoment' : 'moment', 'moments:' + item.id, diaryOccurrence,
+      meal ? '餐食随记' : '生活随记', note);
   }
 
   for (const item of data.growthMeasurements) {

@@ -113,7 +113,7 @@ body{background:var(--canvas-outer);color:var(--ink);line-height:1.48;font-synth
 .app-brand small{display:inline-block;margin-left:4px;color:var(--muted);font-size:.67rem;font-weight:500;letter-spacing:0}
 .app-header-meta{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 8px;min-width:0}
 .app-header h1{font-size:.82rem;line-height:1.45;font-weight:650;margin:0;max-width:100%;overflow-wrap:anywhere;letter-spacing:0}
-.app-header #today-date{font-size:.77rem;font-weight:400;margin:0;letter-spacing:0}
+.app-header #today-date{font-size:.77rem;font-weight:400;margin:0;letter-spacing:0;white-space:nowrap}
 .avatar-button{flex:0 0 44px;width:44px;height:44px;min-height:44px;border:1px solid var(--ui-line);background:var(--ui-soft);color:var(--ink);box-shadow:none;font-weight:700;border-radius:50%}
 .bottom-nav{background:var(--nav-bg);backdrop-filter:blur(18px);border-top:1px solid var(--ui-line);box-shadow:none;padding:5px 7px calc(6px + env(safe-area-inset-bottom));gap:0;width:min(100%,760px)}
 .bottom-nav button{min-width:0;min-height:54px;font-size:.68rem;line-height:1.3;font-weight:500;border-radius:10px;gap:2px;padding:4px 1px;color:var(--muted)}
@@ -445,3 +445,45 @@ button:disabled,.button:disabled{opacity:1;cursor:not-allowed;color:var(--muted)
 .clock-values{display:flex;flex-direction:column;align-items:center;gap:3px}
 .clock-entry{display:block;white-space:nowrap}
 .clock-meal-kind{display:block;color:var(--muted);font-size:.68rem}
+
+/* Local-first quick moments. Keep the visual language consistent with the G theme. */
+.moments-panel{min-width:0}
+.moment-entry-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.moment-entry{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;min-height:76px;min-width:0;padding:10px 4px;border:0;border-radius:14px;background:var(--ui-soft);color:var(--accent);font-size:.86rem;font-weight:600}
+.moment-entry svg{width:23px;height:23px;stroke:currentColor;fill:none;stroke-width:1.65;stroke-linejoin:round;stroke-linecap:round}
+.moment-list{display:grid;margin-top:13px;min-width:0}
+.moment-list h3{margin:0 0 4px;color:var(--muted);font-size:.78rem;font-weight:500}
+.moment-row{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;border-top:1px solid var(--ui-line);padding:11px 0;min-width:0}
+.moment-row-copy{min-width:0;flex:1}
+.moment-row-meta{font-size:.73rem;color:var(--muted);margin:0 0 4px;overflow-wrap:anywhere}
+.moment-row-text{color:var(--ink);font-size:.92rem;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
+.moment-edit{min-height:44px;min-width:44px;flex:none}
+.moment-history{border-top:1px solid var(--ui-line);margin-top:12px}
+.moment-history summary{cursor:pointer;min-height:44px;padding-block:12px;color:var(--accent);font-size:.88rem;line-height:1.5}
+.moment-history .moment-list{margin:0}
+.moment-modal{min-width:0;overscroll-behavior:contain}
+.moment-modal h2{margin-bottom:12px}
+.moment-form{min-width:0;gap:10px}
+.moment-form .muted{font-size:.8rem;line-height:1.55;margin:0}
+.moment-photo-preview{min-width:0;border:1px solid var(--ui-line);border-radius:14px;overflow:hidden;background:var(--ui-soft)}
+.moment-photo-preview img{display:block;object-fit:contain;max-height:220px;width:100%;height:auto}
+.moment-photo-meta{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 10px;color:var(--muted);font-size:.75rem}
+.moment-photo-meta a{min-height:44px;display:flex;align-items:center}
+.moment-photo-controls{display:flex;flex-wrap:wrap;gap:7px}
+.moment-photo-controls button{flex:1 1 120px;min-height:44px}
+.moment-form textarea{min-height:110px;resize:vertical;line-height:1.5}
+.moment-diary-choice{display:flex;align-items:center;gap:8px;min-height:44px;color:var(--ink);font-size:.88rem;line-height:1.4}
+.moment-diary-choice input{width:20px;height:20px;min-height:20px;flex:none}
+.moment-delete{color:var(--danger);min-height:44px}
+.moment-ai{min-height:44px}
+.moment-form [hidden],.moments-panel [hidden]{display:none!important}
+
+/* Date/time dialogs: each field occupies its own row, including on iOS where
+   native date widgets otherwise keep their intrinsic width alongside inline labels. */
+.modal .form-stack,.modal .dialog-body{display:grid;grid-template-columns:minmax(0,1fr);min-width:0;align-items:start}
+.modal .dialog-body{gap:9px}
+.modal .dialog-body>label,.modal .form-stack>label{min-width:0;max-width:100%}
+.modal :is(input[type="date"],input[type="time"],input[type="datetime-local"]){display:block;box-sizing:border-box;width:100%;min-width:0;max-width:100%;min-height:44px;align-self:start;font-size:max(16px,1rem);text-align:start;white-space:nowrap}
+.modal :is(input[type="date"],input[type="time"],input[type="datetime-local"])::-webkit-date-and-time-value{min-width:0;text-align:start;white-space:nowrap;margin:0}
+.modal :is(input[type="date"],input[type="time"],input[type="datetime-local"])::-webkit-datetime-edit{min-width:0;padding-inline:0;white-space:nowrap}
+@media(max-width:340px){.modal :is(input[type="date"],input[type="time"],input[type="datetime-local"]){padding-inline:8px}}

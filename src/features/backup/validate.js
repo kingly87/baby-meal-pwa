@@ -2,6 +2,7 @@ import{isValidMealPlan}from'../meals/preferences.js';
 import { SCHEMA_VERSION, STORE_NAMES } from '../../core/schema.js';
 import { isDiaryRecord } from '../diary/repository.js';
 import { isValidAdCount } from '../records/records.js';
+import { isMomentRecord } from '../moments/repository.js';
 
 const ISO_TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-](\d{2}):(\d{2}))$/;
 
@@ -69,9 +70,11 @@ export function parseAndValidateBackup(text) {
   try { value=typeof text==='string'?JSON.parse(text):structuredClone(text); }
   catch { throw new Error('备份文件无法解析'); }
   if(value?.app!=='baby-growth-assistant') throw new Error('不是小小日子或原宝宝成长助手备份');
-  if(value.schemaVersion!==1&&value.schemaVersion!==SCHEMA_VERSION) throw new Error('不支持的备份版本');
+  if(![1,2,SCHEMA_VERSION].includes(value.schemaVersion)) throw new Error('不支持的备份版本');
   if(!value.data||typeof value.data!=='object') throw new Error('备份缺少数据内容');
-  if((value.schemaVersion===SCHEMA_VERSION&&!Array.isArray(value.data.growthDiaries))||(value.schemaVersion===1&&Object.hasOwn(value.data,'growthDiaries')&&(!Array.isArray(value.data.growthDiaries)||value.data.growthDiaries.length))) throw new Error('growthDiaries 数据格式无效');
+  if((value.schemaVersion>=2&&!Array.isArray(value.data.growthDiaries))||(value.schemaVersion===1&&Object.hasOwn(value.data,'growthDiaries')&&(!Array.isArray(value.data.growthDiaries)||value.data.growthDiaries.length))) throw new Error('growthDiaries 数据格式无效');
+  if((value.schemaVersion===3&&!Array.isArray(value.data.moments))||(value.schemaVersion<3&&Object.hasOwn(value.data,'moments')&&(!Array.isArray(value.data.moments)||value.data.moments.length))) throw new Error('moments 数据格式无效');
+  if(Object.hasOwn(value.data,'momentMedia')) throw new Error('照片原图应使用独立照片备份，不能放在普通 JSON 文件中');
   const data={};
   for(const store of STORE_NAMES) {
     const records=value.data[store]||[];
@@ -108,5 +111,10 @@ export function parseAndValidateBackup(text) {
   for(const item of data.foodPreferences)if(Object.hasOwn(item,'mealPlan')&&!isValidMealPlan(item.mealPlan)||!Array.isArray(item.excluded)||!Array.isArray(item.disliked)||!Array.isArray(item.favorites)||item.excluded.some(value=>typeof value!=='string')||item.disliked.some(value=>typeof value!=='string'))fail('foodPreferences');
   for(const item of data.appSettings)if(item.activeBabyId&&!babyIds.has(item.activeBabyId)||item.notifiedTaskIds!=null&&(!Array.isArray(item.notifiedTaskIds)||item.notifiedTaskIds.some(value=>typeof value!=='string'))||item.notificationsEnabled!=null&&typeof item.notificationsEnabled!=='boolean')fail('appSettings');
   for(const item of data.growthDiaries)if(!isDiaryRecord(item))fail('growthDiaries');
+  const mediaIds=new Set();
+  for(const item of data.moments){
+    if(!isMomentRecord(item)||(item.mediaId&&mediaIds.has(item.mediaId)))fail('moments');
+    if(item.mediaId)mediaIds.add(item.mediaId);
+  }
   return {app:value.app,schemaVersion:value.schemaVersion,exportedAt:value.exportedAt||null,data};
 }

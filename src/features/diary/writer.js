@@ -116,6 +116,14 @@ function storyEvents(facts, context) {
       } else if (checked) {
         event = { kind: 'checkedMeal', food: checked[1], time: null };
       }
+    } else if ((kind === 'moment' || kind === 'mealMoment') && (time || entry.occurredAt === facts.date) && context &&
+               entry.private === false && id.startsWith('moments:') && detail && detail.length <= 1000 &&
+               label === (kind === 'mealMoment' ? '餐食随记' : '生活随记') &&
+               facts.entries.some(row => row?.kind === kind && row.id === id && row.private === false &&
+                 row.occurredAt === entry.occurredAt && row.label === entry.label && row.detail === entry.detail)) {
+      // Keep a parent's description as confirmed text, not an inferred action,
+      // amount, diagnosis or claim that food pictured was actually eaten.
+      event = { kind, note: detail, time };
     } else if (kind === 'new-food') {
       const match = /^首次尝试：(.+)$/u.exec(label);
       if (match) event = { kind, food: match[1], time };
@@ -159,7 +167,17 @@ function storyEvents(facts, context) {
     }
   }
   const conflictIds = new Set([...conflicting].map(event => event.id).filter(Boolean));
-  const actualFoods = new Set(events.filter(event => event.kind === 'meal').map(event => event.food));
+  const actualMeals = events.filter(event => event.kind === 'meal');
+  const mealNotes = events.filter(event => event.kind === 'mealMoment');
+  const normalizeMeal = value => text(value).normalize('NFKC');
+  // A matching standalone note and actual-meal row can document the same dish.
+  // Only suppress the weaker duplicate if the complete text and nearby time
+  // match; never guess that two different descriptions are the same event.
+  const duplicateMealNote = event => event.kind === 'mealMoment' && actualMeals.some(meal =>
+    meal.time && event.time && Math.abs(meal.time - event.time) <= 15 * 60000 &&
+    normalizeMeal(meal.food) === normalizeMeal(event.note));
+  const actualFoods = new Set(actualMeals.map(event => event.food));
+  const momentFoods = new Set(mealNotes.map(event => normalizeMeal(event.note)));
   function duplicatesDirectEvent(task) {
     if (task.kind !== 'task') return false;
     const near = event => event.time && Math.abs(event.time - task.time) <= 90 * 60000;
@@ -169,12 +187,13 @@ function storyEvents(facts, context) {
       return events.some(event => (event.kind === 'sleepStart' || event.kind === 'sleepEnd') && event.sleepType === type);
     }
     if (task.taskName.endsWith('喝奶')) return events.some(event => event.kind === 'milk' && near(event));
-    if (task.taskName.endsWith('辅食')) return events.some(event => event.kind === 'meal' && near(event));
+    if (task.taskName.endsWith('辅食')) return events.some(event => (event.kind === 'meal' || event.kind === 'mealMoment') && near(event));
     return false;
   }
   const chosen = events.filter(event => !conflicting.has(event)
     && !(event.kind === 'sleepStart' && conflictIds.has(event.id))
-    && !(event.kind === 'checkedMeal' && actualFoods.has(event.food))
+    && !(event.kind === 'checkedMeal' && (actualFoods.has(event.food) || momentFoods.has(normalizeMeal(event.food))))
+    && !duplicateMealNote(event)
     && !duplicatesDirectEvent(event));
   chosen.sort((a, b) => {
     if (!a.time && !b.time) return a.order - b.order;
@@ -321,6 +340,16 @@ function sentence(event, when, style, name, firstMilk) {
       parent: '这次' + slot + '是' + event.food + portion + '。',
       baby: '我的' + slot + '里有' + event.food + portion + '。',
       storybook: slot + '这一笔写的是' + event.food + portion + '。'
+    }[style];
+  }
+  if (kind === 'moment' || kind === 'mealMoment') {
+    const label = kind === 'mealMoment' ? '餐食' : '生活';
+    // Quoting the confirmed note avoids changing person, action, or quantity
+    // when the note describes a scene rather than a complete observed event.
+    return when + {
+      parent: '还有一段' + label + '小记想留给你：“' + event.note + '”。',
+      baby: '今天的' + label + '小记写着：“' + event.note + '”。',
+      storybook: '书页旁记下这段' + label + '小事：“' + event.note + '”。'
     }[style];
   }
   if (kind === 'task') return when + {
@@ -472,6 +501,20 @@ export function buildAiDiaryPayload(facts, {style='parent'}={}) {
     else if(event.kind==='meal') {
       fact='实际餐食：'+(event.slot?event.slot+' ':'')+event.food.slice(0,100);
       if(event.portion&&/^\s*\d+(?:\.\d+)?\s*(?:g|ml|克|毫升|份|碗|勺)\s*$/iu.test(event.portion))fact+='，记录份量'+event.portion.trim();
+    } else if(event.kind==='moment'||event.kind==='mealMoment') {
+      // The gateway already validates 400 UTF-16 units per line. Keep the full
+      // opted-in description (up to 1000 units) without splitting surrogate pairs.
+      // Continuation lines deliberately have no invented timestamp.
+      const label=event.kind==='mealMoment'?'餐食随记':'生活随记';
+      let block='';
+      const parts=[];
+      for(const character of event.note){
+        if(block.length+character.length>350){parts.push(block);block='';}
+        block+=character;
+      }
+      if(block)parts.push(block);
+      parts.forEach((part,index)=>lines.push((index===0&&time?time+' ':'')+label+(index===0?'（家长确认）：':'（续）：')+part));
+      continue;
     } else if(event.kind==='task') fact='家长标记事项完成：'+event.taskName+'（仅为勾选，不代表实际摄入或睡眠）';
     else if(event.kind==='new-food') fact='首次尝试食物：'+event.food.slice(0,100);
     if(!fact)continue;

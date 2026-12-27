@@ -120,3 +120,13 @@ test('UI exposes range controls, actual dates/times, missing and error states', 
   assert.match(error, /data-clock-days="30" aria-pressed="true"/);
   assert.doesNotMatch(error, /<table/);
 });
+
+test('confirmed standalone meals enter actual eating times without a planned menu or a duplicated same-minute time',()=>{
+ const model=clockComparisonModel({babyId,now,menus:[menu('week',[{meals:[actual('l','lunch',at(5,12,16))]}])],moments:[
+ {id:'d',babyId,category:'meal',text:'合成午餐',occurredAt:at(5,12,16)},
+ {id:'n',babyId,category:'meal',text:'合成晚餐',occurredAt:at(5,18,4)},
+ {id:'x',babyId:other,category:'meal',text:'其他宝宝',occurredAt:at(5,11)},
+ {id:'p',babyId,category:'private',text:'私密',occurredAt:at(5,15)}
+ ]});
+ assert.deepEqual(times(model.rows.at(-1),'meals'),['12:16','18:04']);
+});

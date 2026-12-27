@@ -61,7 +61,7 @@ test('AD backup round trip and V2 audit preserve AD and legacy urine without con
   const original=ad('ad-a',{value:3,private:true,note:'私密补记'});
   const repo=new MemoryRepository({babies,appSettings:[settings],dailyRecords:[urine,original]});
   const backup=await createBackup(repo,()=>at(25,17));
-  assert.equal(backup.schemaVersion,2);
+  assert.equal(backup.schemaVersion,3);
   const serialized=JSON.stringify(backup);
   const restored=new MemoryRepository();
   await restoreBackupIntoEmpty(restored,serialized);

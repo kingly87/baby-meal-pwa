@@ -38,7 +38,7 @@ function byBaby(items, babyId) {
 const pad = value => String(value).padStart(2, '0');
 
 export function clockComparisonModel({
-  babyId, records = [], sleeps = [], menus = [], days = 7, endDate, now = new Date()
+  babyId, records = [], sleeps = [], menus = [], moments = [], days = 7, endDate, now = new Date()
 } = {}) {
   if (typeof babyId !== 'string' || !babyId.trim()) throw new Error('请选择宝宝');
   if (!RANGES.has(days)) throw new Error('作息范围只能是 7、14 或 30 天');
@@ -106,6 +106,17 @@ export function clockComparisonModel({
         add('meals', at, kind);
       }
     }
+  }
+
+  // Parent-confirmed standalone meals also have actual clock times, without a planned menu.
+  for (const moment of byBaby(moments,babyId)) {
+    if(moment.category!=='meal'||moment.private===true||typeof moment.text!=='string'||!moment.text.trim()) continue;
+    const at=parseActualTime(moment.occurredAt);
+    if(at==null||at>nowMs)continue;
+    if(moment.date&&moment.date!==localDateKey(new Date(at)))continue; // Original civil date is authoritative; its local clock is unknown in a different zone.
+    const row=byDate.get(localDateKey(new Date(at)));
+    if(!row||row.meals.some(event=>event.time===pad(new Date(at).getHours())+':'+pad(new Date(at).getMinutes())))continue;
+    add('meals',at,'other');
   }
 
   for (const row of rows) for (const field of FIELDS) {
