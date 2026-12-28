@@ -1,4 +1,5 @@
 import {buildAiDiaryPayload} from './writer.js';
+import {buildCuratedAiRequest} from './curated.js';
 export const AI_CONFIG_KEY='baby-diary-ai-device-v1';
 const sessionKey='baby-diary-ai-session-v1';
 const NAME_MARKER='【宝宝称呼】';
@@ -163,4 +164,44 @@ export async function generateAiDiary(facts,{style,confirm=globalThis.confirm,co
   const draft=await response.json();
   if(!draft||typeof draft.title!=='string'||typeof draft.body!=='string'||!draft.title.trim()||!draft.body.trim()||draft.title.length>120||draft.body.length>3000)throw new Error('AI 返回格式异常，原稿保留。');
   return {...applyLocalName(draft,facts.babyName),style};
+}
+export async function generateCuratedAiDiary(facts,{style='parent',confirm=globalThis.confirm,config=readAiConfig(),fetcher=globalThis.fetch}={}){
+  if(!config)throw new Error('请先在「文风与更多」配置 AI 日记服务地址和访问码。');
+  const {payload,resolveSelection}=buildCuratedAiRequest(facts,{style});
+  const normalized=validateAiConfig(config);
+  if(!confirm('是否将下列时间线发送给日记服务（Cloudflare）及阿里云百炼 Qwen 进行受限选稿？仅由模型选择主线与安全感想编号，正文事实句由本机按记录锁定组合；不发送完整备份、照片、生日、宝宝ID或姓名字段。请检查食物名称及已选入日记的随手记文字，不要包含姓名、住址、健康等私人信息。\n服务地址：'+normalized.endpoint+'\n\n'+payload.lines.join('\n')))return null;
+  let response;
+  try{response=await fetcher(normalized.endpoint,{method:'POST',redirect:'error',credentials:'omit',headers:{'Content-Type':'application/json','Authorization':'Bearer '+normalized.token},body:JSON.stringify(payload),signal:AbortSignal.timeout(45000)})}
+  catch{throw new Error('AI 服务暂时无法连接，草稿未变更。')}
+  if(!response.ok){
+    let error;
+    if([400,403,422,429,502,503].includes(response.status)){
+      try{error=(await response.json())?.error}catch{/* Non-JSON gateway errors remain generic. */}
+    }
+    if(response.status===429){
+      if(error==='rate_limited')throw new Error('AI 请求过于频繁，请等约一分钟后手动重试；原稿保留。');
+      if(error==='quota')throw new Error('AI 生成额度已用完。');
+      if(error==='provider_limit')throw new Error('AI 模型服务暂时限流，请稍后再试；原稿保留。');
+      throw new Error('AI 请求暂时受限，请稍后再试或使用本地模板；原稿保留。');
+    }
+    if(response.status===503&&error==='rate_limit_unavailable')throw new Error('AI 服务安全检查暂不可用，请稍后再试或使用本地模板；原稿保留。');
+    if(response.status===403){
+      if(error==='access')throw new Error('日记访问码不正确，请检查 AI 服务设置。');
+      if(error==='origin')throw new Error('当前页面未获日记服务授权。');
+      if(error==='free_tier_or_access')throw new Error('Qwen 免费额度或模型授权受限，请检查百炼控制台。');
+      throw new Error('AI 服务访问未授权，原稿保留。');
+    }
+    if(response.status===422){
+      if(error==='selection_check')throw new Error('AI 未通过选稿校验，原稿保留。');
+      if(error==='incomplete')throw new Error('AI 模型输出未完成，原稿保留。');
+      if(error==='format_check')throw new Error('AI 模型返回格式异常，原稿保留。');
+      throw new Error('AI 草稿未通过检查，原稿保留。');
+    }
+    if(response.status===400&&error==='bad_payload')throw new Error('时间线格式或长度不符合 AI 服务要求，原稿保留。');
+    if(response.status===503&&error==='quota_unavailable')throw new Error('AI 额度服务暂不可用，原稿保留。');
+    if(response.status===502)throw new Error('Qwen 模型服务响应异常，原稿保留。');
+    throw new Error('AI 生成失败，请稍后再试或使用本地模板。');
+  }
+  const selection=await response.json();
+  return resolveSelection(selection);
 }

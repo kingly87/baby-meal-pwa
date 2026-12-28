@@ -487,3 +487,30 @@ button:disabled,.button:disabled{opacity:1;cursor:not-allowed;color:var(--muted)
 .modal :is(input[type="date"],input[type="time"],input[type="datetime-local"])::-webkit-date-and-time-value{min-width:0;text-align:start;white-space:nowrap;margin:0}
 .modal :is(input[type="date"],input[type="time"],input[type="datetime-local"])::-webkit-datetime-edit{min-width:0;padding-inline:0;white-space:nowrap}
 @media(max-width:340px){.modal :is(input[type="date"],input[type="time"],input[type="datetime-local"]){padding-inline:8px}}
+
+/* Custom meals: a single clear action, separate from optional recipe planning. */
+.custom-meals-panel{display:grid;gap:8px;min-width:0}
+.custom-meals-panel p{margin:0}
+.custom-meal-add{min-height:48px;width:100%;font-weight:550;margin:4px 0}
+.custom-meal-empty{font-size:.82rem;padding:4px 0}
+.custom-meal-row{display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid var(--ui-line);padding:10px 0;min-width:0}
+.custom-meal-row>div{flex:1;min-width:0}
+.custom-meal-row time,.custom-meal-row small{font-size:.76rem;color:var(--muted)}
+.custom-meal-row p{margin:4px 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
+.custom-meal-row button{min-width:44px;min-height:44px;flex:none}
+.custom-meal-history summary{min-height:44px;cursor:pointer;padding:12px 0;font-size:.88rem;color:var(--accent)}
+.moment-form [hidden]{display:none!important}
+
+/* Curated diary locked-fact preview and collapsed data card. */
+.diary-locked-preview{padding:12px;border-radius:12px;background:var(--ui-soft);border:1px solid var(--ui-line);display:grid;gap:6px;margin-bottom:10px}
+.diary-locked-preview h3{margin:0;font-size:1.05rem;color:var(--ink)}
+.diary-locked-preview .diary-story-body{padding:4px 0 0;font-size:.94rem}
+.diary-locked-note{margin:0;font-size:.78rem;color:var(--muted);line-height:1.5}
+.diary-record-card{border-top:1px solid var(--ui-line);padding-top:3px;min-width:0}
+.diary-record-card summary{min-height:44px;display:flex;align-items:center;cursor:pointer;color:var(--accent);font-size:.88rem;font-weight:600}
+.diary-record-content{display:grid;gap:10px;padding:6px 0 4px;font-size:.84rem;line-height:1.55;color:var(--ink)}
+.diary-record-list,.diary-record-section ul{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.diary-record-list li{display:grid;grid-template-columns:minmax(44px,auto) minmax(0,1fr);gap:8px;align-items:baseline}
+.diary-record-time{font-variant-numeric:tabular-nums;color:var(--muted);font-size:.78rem}
+.diary-record-section{border-top:1px dashed var(--ui-line);padding-top:8px;display:grid;gap:4px}
+.diary-record-section h4{margin:0;font-size:.78rem;font-weight:600;color:var(--muted)}

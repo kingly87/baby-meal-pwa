@@ -239,12 +239,12 @@ function milkComparison(item) {
   const amount = Math.abs(diff);
   return near + '今天这一笔' + direction + (amount < 0.1 ? '不到0.1' : rounded(amount)) + '毫升。';
 }
-function comparisonFor(events, comparisons, date, hasConflictingSleep, facts) {
+function rawComparisonsFor(events, comparisons, date, hasConflictingSleep, facts) {
   const result = new Map();
   const night = events.filter(event => event.kind === 'sleepEnd' && event.sleepType === '夜间睡眠');
   if (!hasConflictingSleep && night.length === 1) {
     const compared = chooseComparison(comparisons, 'nightSleep', 'min', night[0].minutes, date);
-    if (compared) result.set(night[0], nightComparison(compared));
+    if (compared) result.set(night[0], compared);
   }
   const milk = events.filter(event => event.kind === 'milk');
   const first = milk[0];
@@ -260,9 +260,33 @@ function comparisonFor(events, comparisons, date, hasConflictingSleep, facts) {
     const previous = chooseComparison(comparisons, 'firstMilk', 'ml', first.amount, date);
     const recent = chooseComparison(comparisons, 'firstMilkRecent', 'ml', first.amount, date);
     // Prefer the broader recent median; fall back to yesterday.
-    if (recent || previous) result.set(first, milkComparison(recent || previous));
+    if (recent || previous) result.set(first, recent || previous);
   }
   return result;
+}
+function comparisonFor(events, comparisons, date, hasConflictingSleep, facts) {
+  const raw = rawComparisonsFor(events, comparisons, date, hasConflictingSleep, facts);
+  const result = new Map();
+  for (const [event, item] of raw.entries()) {
+    result.set(event, item.kind === 'nightSleep' ? nightComparison(item) : milkComparison(item));
+  }
+  return result;
+}
+
+export function extractDiaryEvidence(facts) {
+  if (!facts || typeof facts !== 'object' || !Array.isArray(facts.entries)) throw new TypeError('日记事实无效');
+  assertDate(facts.date);
+  const context = facts.storyContext?.version === 1 && Array.isArray(facts.storyContext.events) ? facts.storyContext : null;
+  const comparisons = Array.isArray(context?.comparisons) ? context.comparisons : [];
+  const { events, hasConflictingSleep } = storyEvents(facts, context);
+  const verifiedComparisons = rawComparisonsFor(events, comparisons, facts.date, hasConflictingSleep, facts);
+  return {
+    date: facts.date,
+    name: text(facts.babyName) || '宝宝',
+    events,
+    hasConflictingSleep,
+    verifiedComparisons
+  };
 }
 
 function questionTargets(events) {

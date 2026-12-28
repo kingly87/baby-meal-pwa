@@ -1,3 +1,5 @@
+import { combineCuratedBody, verifyCuratedDraft } from './curated.js';
+
 const STYLES = new Set(['parent', 'baby', 'storybook']);
 const STORE = 'growthDiaries';
 const isText = value => typeof value === 'string' && Boolean(value.trim());
@@ -29,7 +31,8 @@ export function diaryId(babyId, date) {
 const STORY_KINDS = new Set(['milk', 'water', 'meal', 'growth', 'tooth', 'new-food', 'sleepStart', 'sleepEnd', 'task', 'moment', 'mealMoment']);
 const ENTRY_KEYS = new Set(['kind', 'id', 'occurredAt', 'label', 'detail', 'private']);
 const FACT_KEYS = new Set(['babyId', 'date', 'babyName', 'entries', 'storyContext']);
-const RECORD_KEYS = new Set(['id', 'babyId', 'date', 'title', 'body', 'style', 'facts', 'createdAt', 'updatedAt']);
+const RECORD_KEYS = new Set(['id', 'babyId', 'date', 'title', 'body', 'style', 'facts', 'curated', 'createdAt', 'updatedAt']);
+const CURATED_KEYS = new Set(['version', 'mode', 'mainId', 'reflectionId', 'lockedBody', 'reflection']);
 const CONTEXT_KEYS = new Set(['version', 'events', 'comparisons']);
 const COMPARISON_KEYS = new Set(['kind', 'current', 'reference', 'unit', 'referenceDate', 'sampleCount']);
 const COMPARISON_UNITS = new Map([['nightSleep', 'min'], ['firstMilk', 'ml'], ['firstMilkRecent', 'ml']]);
@@ -114,8 +117,29 @@ function copyStoryContext(context) {
   })) };
 }
 
+function isCuratedMeta(value, body) {
+  if (!isObject(value) || !hasOnlyKeys(value, CURATED_KEYS)) return false;
+  if (value.version !== 1 || !['local', 'ai'].includes(value.mode)) return false;
+  if (value.mainId !== null && (!isText(value.mainId) || value.mainId.length > 200)) return false;
+  if (value.reflectionId !== null && (!isText(value.reflectionId) || value.reflectionId.length > 80)) return false;
+  if (!isText(value.lockedBody) || value.lockedBody.length > 3000) return false;
+  if (typeof value.reflection !== 'string' || value.reflection.length > 300) return false;
+  return body === combineCuratedBody(value.lockedBody, value.reflection);
+}
+
+function copyCurated(value) {
+  return {
+    version: 1,
+    mode: value.mode,
+    mainId: value.mainId,
+    reflectionId: value.reflectionId,
+    lockedBody: value.lockedBody,
+    reflection: typeof value.reflection === 'string' ? value.reflection.trim() : ''
+  };
+}
+
 export function isDiaryRecord(record) {
-  return isObject(record) && isText(record.babyId) && isDiaryDate(record.date)
+  const baseValid = isObject(record) && isText(record.babyId) && isDiaryDate(record.date)
     && record.id === diaryId(record.babyId, record.date) && STYLES.has(record.style)
     && isText(record.title) && isText(record.body)
     && isFacts(record.facts, record.babyId, record.date)
@@ -123,6 +147,15 @@ export function isDiaryRecord(record) {
       && hasOnlyKeys(record.facts, FACT_KEYS) && record.facts.entries.every(entry => hasOnlyKeys(entry, ENTRY_KEYS))))
     && isTimestamp(record.createdAt) && isTimestamp(record.updatedAt)
     && Date.parse(record.createdAt) <= Date.parse(record.updatedAt);
+  if (!baseValid) return false;
+  if (!Object.hasOwn(record, 'curated')) return true;
+  return isCuratedMeta(record.curated, record.body)
+    && verifyCuratedDraft(record.facts, {
+      style: record.style,
+      title: record.title,
+      body: record.body,
+      curated: record.curated
+    });
 }
 
 function assertDiaryRecord(record, babyId, date) {
@@ -141,13 +174,21 @@ export async function listDiaries(repository, { babyId }) {
   return records.map(record => assertDiaryRecord(record, babyId, record.date)).sort((a, b) => b.date.localeCompare(a.date));
 }
 
-export async function saveDiary(repository, { babyId, date, title, body, style, facts },
+export async function saveDiary(repository, { babyId, date, title, body, style, facts, curated },
   { now = () => new Date().toISOString() } = {}) {
   const id = diaryId(babyId, date);
   if (!isText(title) || !isText(body) || !STYLES.has(style) || !isFacts(facts, babyId, date)) throw new Error('日记内容无效');
   // Persist only known, serializable fields from the evidence snapshot, not UI state or services.
   const evidence = { babyId, date, babyName: facts.babyName, entries: facts.entries.map(copyEntry),
     ...(Object.hasOwn(facts, 'storyContext') ? { storyContext: copyStoryContext(facts.storyContext) } : {}) };
+  let persistedCurated;
+  if (curated !== undefined && curated !== null) {
+    if (!isObject(curated)) throw new Error('日记内容无效');
+    persistedCurated = copyCurated(curated);
+    if (!isCuratedMeta(persistedCurated, body) || !verifyCuratedDraft(evidence, { style, title, body, curated: persistedCurated })) {
+      throw new Error('日记内容无效');
+    }
+  }
   return repository.transaction(['babies', STORE], async tx => {
     if (!await tx.get('babies', babyId)) throw new Error('找不到日记所属宝宝');
     const previous = await tx.get(STORE, id);
@@ -156,6 +197,7 @@ export async function saveDiary(repository, { babyId, date, title, body, style, 
     if (!isTimestamp(time)) throw new Error('日记保存时间无效');
     const updatedAt = previous && Date.parse(previous.updatedAt) > Date.parse(time) ? previous.updatedAt : time;
     const record = { id, babyId, date, title, body, style, facts: evidence,
+      ...(persistedCurated ? { curated: persistedCurated } : {}),
       createdAt: previous?.createdAt ?? time, updatedAt };
     return tx.put(STORE, assertDiaryRecord(record, babyId, date));
   });
