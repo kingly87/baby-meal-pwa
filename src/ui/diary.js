@@ -79,7 +79,7 @@ export function createDiarySession({repository,now=()=>new Date(),confirm=global
       // validates and retains only its permitted, minimal derived evidence.
       update({busy:false,editing:false,style:draft.style,title:draft.title,body:draft.body,facts,dirty:true,status:hasPublic?'':'这一天暂无可用于日记的记录，可点击编辑补充。'},'generated');
       return true;
-    }catch(error){if(current(token))update({busy:false,error:'生成草稿失败：'+errorText(error),review:mode==='ai'?(error?.review||null):null,status:''});return false}
+    }catch(error){if(current(token))update({busy:false,error:'生成草稿失败：'+errorText(error),review:mode==='ai'?(error?.review||null):null,status:''},'generate-error');return false}
   }
   async function save(){
     if(paused||state.busy||!state.loaded)return false;
@@ -177,16 +177,16 @@ export function diaryView(state,{today=localDateKey()}={}){
     <div class="diary-selectors"><label for="diary-date">日期<input id="diary-date" type="date" value="${esc(state.date)}" max="${esc(today)}"${busy}></label><label for="diary-history">往期日记<select id="diary-history"${busy}${state.savedDates.length?'':' disabled'}><option value="">${state.savedDates.length?'选择往期':'暂无往期'}</option>${state.savedDates.map(date=>`<option value="${esc(date)}"${date===state.date?' selected':''}>${esc(date)}</option>`).join('')}</select></label></div>
     <article class="diary-paper${editing?' diary-paper-editing':''}" aria-label="日记书页"><header class="diary-paper-meta"><div><time datetime="${esc(state.date)}">${esc(pageDate(state.date))}</time>${age?`<span class="diary-age">${esc(age)}</span>`:''}</div><span id="diary-saved" class="diary-badge" data-diary-status="${state.dirty?'draft':state.saved?'saved':'empty'}"${savedText?'':' hidden'}>${savedText}</span></header>
     <div class="diary-story">${story}</div></article>
-    <div id="diary-status" class="diary-status" role="status" aria-live="polite"${state.status?'':' hidden'}>${esc(state.status)}</div><p id="diary-error" class="dialog-error" role="alert"${state.error?'':' hidden'}>${esc(state.error)}</p>
+    <div id="diary-status" class="diary-status" role="status" aria-live="polite"${state.status?'':' hidden'}>${esc(state.status)}</div><p id="diary-error" class="dialog-error" role="alert" style="white-space:pre-line;overflow-wrap:anywhere"${state.error?'':' hidden'}>${esc(state.error)}</p>
     ${state.review?`<details class="diary-tools"><summary>查看 AI 待校对稿（未通过核对）</summary><div class="diary-tools-content"><p>这不是最终日记，可能存在时间、数值、顺序或虚构内容。请对照实际记录，必要时手动编辑；原稿和已保存日记未被替换。</p><h3>${esc(state.review.title)}</h3><div class="diary-story-body">${esc(state.review.body)}</div></div></details>`:''}
     <button id="diary-retry" class="button diary-outline" type="button"${!state.loaded&&!state.busy&&state.error?'':' hidden'}>重新读取</button>
     <div class="diary-actions"><button id="diary-ai" type="button" class="button diary-main"${locked}>AI 生成日记</button>${firstAction}<button id="diary-save" type="button" class="button diary-main"${showSave?'':' hidden'}${canSave?'':' disabled'}>保存日记</button>${editAction}</div>
     <details id="diary-tools" class="diary-tools"><summary>文风与更多</summary><div class="diary-tools-content"><label for="diary-style">草稿风格</label><select id="diary-style"${locked}>${Object.entries(styles).map(([key,label])=>`<option value="${key}"${key===state.selectedStyle?' selected':''}>${label}</option>`).join('')}</select>${moreGenerate}<p>本地模板沿一天的时间线、结合可用的往日记录生成草稿，不联网。默认不写入私密记录，可自行编辑。</p><details><summary>AI 服务设置</summary><label for="diary-ai-url">服务地址</label><input id="diary-ai-url" type="url" placeholder="https://…"><label for="diary-ai-token">日记访问码（非 API Key）</label><input id="diary-ai-token" type="password" autocomplete="off"><button id="diary-ai-config" type="button" class="button diary-outline"${locked}>保存到本机</button><button id="diary-ai-clear" type="button" class="button diary-outline"${locked}>清除设置</button><p id="diary-ai-status" role="status"></p><p>访问码仅保存于此设备的浏览器中，不会进入备份。请勿在共用设备保存。仅主动点击 AI 生成并确认发送内容后联网；本地模板和手动编辑保持可用。</p></details></div></details>`;
 }
 
-export function createDiaryPanel({repository,document=globalThis.document,now=()=>new Date(),notify=()=>{},confirm=globalThis.confirm}){
+export function createDiaryPanel({repository,document=globalThis.document,now=()=>new Date(),notify=()=>{},confirm=globalThis.confirm,build=buildDiaryFacts,generate=generateDiaryDraft,generateAI=generateAiDiary}){
   let panel=null;
-  const session=createDiarySession({repository,now,notify,confirm,onChange:draw});
+  const session=createDiarySession({repository,now,notify,confirm,build,generate,generateAI,onChange:draw});
   function draw(reason){
     if(!panel)return;
     const state=session.state(),q=selector=>panel.querySelector(selector);
@@ -210,6 +210,10 @@ export function createDiaryPanel({repository,document=globalThis.document,now=()
     if(q('#diary-edit'))q('#diary-edit').onclick=()=>session.beginEdit();
     if(q('#diary-preview'))q('#diary-preview').onclick=()=>session.preview();
     if(reason==='editing')q('#diary-entry-title')?.focus({preventScroll:true});
+    if(reason==='generate-error'){
+      const errorEl=q('#diary-error');
+      if(errorEl&&!errorEl.hidden)errorEl.scrollIntoView?.({block:'center'});
+    }
     q('#diary-generate').onclick=()=>session.generateDraft();
     q('#diary-ai').onclick=()=>session.generateDraft('ai');
     let aiConfig=readAiConfig();

@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {MemoryRepository} from '../src/db.js';
-import {createDiarySession,diaryView,diarySummary,diaryAge} from '../src/ui/diary.js';
+import {createDiarySession,createDiaryPanel,diaryView,diarySummary,diaryAge} from '../src/ui/diary.js';
+import {generateAiDiary} from '../src/features/diary/ai-client.js';
+import {handler} from '../server/diary/worker.js';
 import {getDiary,listDiaries} from '../src/features/diary/repository.js';
 import {growthView} from '../src/ui/growth.js';
 
@@ -281,4 +283,103 @@ test('generation status follows public timeline context before falling back to d
  assert.match((await run([rawEntry],{version:1,events:[{...sleepEnd,private:true}],comparisons:[]})).status,/暂无可用于日记的记录/);
  assert.equal((await run([rawEntry],undefined)).status,'');
  assert.match((await run([],undefined)).status,/暂无可用于日记的记录/);
+});
+
+test('diary view renders unfolded multiline error with wrapping while preserving original story and collapsed review',()=>{
+ const html=diaryView({
+   date:day,birthday:'2025-10-20',savedDates:[day],title:'原稿标题',body:'原稿正文',
+   saved:true,dirty:false,editing:false,style:'parent',selectedStyle:'parent',loaded:true,busy:false,
+   status:'',error:'生成草稿失败：AI 时间与时间线不符，原稿保留。\n缺少时间：08:00\n多出时间：08:01',
+   review:{title:'待核对标题',body:'08:01喝奶180ml。'}
+ },{today:day});
+ const errorTag=html.match(/<p id="diary-error"[^>]*>[\s\S]*?<\/p>/)?.[0]||'';
+ assert.ok(errorTag);
+ assert.doesNotMatch(errorTag,/\bhidden\b/);
+ assert.match(errorTag,/white-space:\s*pre-line/);
+ assert.match(errorTag,/overflow-wrap:\s*anywhere/);
+ assert.match(errorTag,/时间与时间线不符/);
+ assert.match(errorTag,/缺少时间：08:00\n多出时间：08:01/);
+ const detailsIdx=html.indexOf('<details');
+ const errorIdx=html.indexOf('id="diary-error"');
+ assert.ok(errorIdx>0&&detailsIdx>errorIdx,'error alert must stay unfolded before details');
+ assert.match(html,/原稿正文/);
+ assert.match(html,/查看 AI 待校对稿/);
+ assert.match(html,/08:01喝奶180ml。/);
+});
+
+test('real worker through client to diary panel scrolls visible error into view and preserves original draft and review',async()=>{
+ const repository=repo();
+ const milkFacts={date:day,babyId:'a',babyName:'果果',birthday:'2025-10-20',entries:[
+   {kind:'milk',id:'dailyRecords:1',occurredAt:new Date(2026,11,24,8).toISOString(),label:'喝奶 180 ml',detail:'',private:false},
+   {kind:'meal',id:'weeklyMenus:1',occurredAt:new Date(2026,11,24,12).toISOString(),label:'实际餐食记录：小米粥',detail:'记录份量：80g',private:false}
+ ]};
+ const origin='https://kingly87.github.io';
+ const config={endpoint:'https://worker.example/api/diary',token:'fake-family-authorization-token'};
+ const env={APP_ORIGINS:origin,DIARY_ACCESS_TOKEN:config.token,DASHSCOPE_API_KEY:'synthetic-test-key',RATE_LIMIT_KEY_SECRET:'fixture-only-rate-limit-hmac-secret-12345678',DIARY_POST_LIMITER:{limit:async()=>({success:true})},QUOTA:{idFromName:()=>1,get:()=>({fetch:async()=>new Response('{}',{status:200})})}};
+ const wrongBody='08:01喝奶180ml。12:00小米粥，80g。';
+ const scrollCalls=[];
+ const makeEl=(tag='div')=>{
+   let _html='',nodes=new Map();
+   const ensure=id=>{
+     if(!nodes.has(id)){
+       const el={id,value:'',textContent:'',placeholder:'',disabled:false,hidden:false,open:false,dataset:{},focus(){},scrollIntoView(opts){scrollCalls.push({id,opts})}};
+       nodes.set(id,el);
+     }
+     return nodes.get(id);
+   };
+   const el={
+     tag,className:'',parentNode:null,children:[],
+     setAttribute(){},
+     replaceChildren(...kids){this.children=kids;for(const k of kids)k.parentNode=this},
+     get innerHTML(){return _html},
+     set innerHTML(v){
+       _html=String(v);
+       nodes=new Map();
+       const errMatch=_html.match(/<p id="diary-error"([^>]*)>([\s\S]*?)<\/p>/);
+       if(errMatch){
+         const errNode=ensure('diary-error');
+         errNode.hidden=/\bhidden\b/.test(errMatch[1]);
+         errNode.textContent=errMatch[2];
+       }
+     },
+     querySelector(sel){
+       const id=sel.startsWith('#')?sel.slice(1):sel;
+       if(id==='diary-entry-title'||id==='diary-body'||id==='diary-preview'){
+         return _html.includes(`id="${id}"`)?ensure(id):null;
+       }
+       if(id==='diary-story-title'||id==='diary-story-body'||id==='diary-edit'){
+         return _html.includes(`id="${id}"`)?ensure(id):null;
+       }
+       return ensure(id);
+     }
+   };
+   return el;
+ };
+ const fakeDoc={createElement:tag=>makeEl(tag)};
+ const host=makeEl('div');
+ const panel=createDiaryPanel({
+   repository,document:fakeDoc,now,confirm:()=>true,
+   build:async()=>milkFacts,
+   generateAI:async(f,opts)=>generateAiDiary(f,{...opts,config,confirm:()=>true,fetcher:async(url,init)=>{
+     const req=new Request(url,{method:init.method,headers:{...init.headers,Origin:origin,'CF-Connecting-IP':'192.0.2.3'},body:init.body});
+     return handler(req,env,{fetcher:async()=>Response.json({choices:[{finish_reason:'stop',message:{content:JSON.stringify({title:'待查',body:wrongBody})}}]})});
+   }})
+ });
+ await panel.attach(host,{id:'a',name:'果果',birthday:'2025-10-20'});
+ const section=host.children[0];
+ section.querySelector('#diary-edit').onclick();
+ section.querySelector('#diary-entry-title').oninput({target:{value:'原稿标题'}});
+ section.querySelector('#diary-body').oninput({target:{value:'原稿正文'}});
+ await section.querySelector('#diary-save').onclick();
+ scrollCalls.length=0;
+ await section.querySelector('#diary-ai').onclick();
+ assert.equal(scrollCalls.length,1);
+ assert.equal(scrollCalls[0].id,'diary-error');
+ assert.equal(section.querySelector('#diary-error').hidden,false);
+ assert.match(section.innerHTML,/时间与时间线不符/);
+ assert.match(section.innerHTML,/缺少时间：08:00/);
+ assert.match(section.innerHTML,/多出时间：08:01/);
+ assert.match(section.innerHTML,/原稿正文/);
+ assert.match(section.innerHTML,/果果 · 待查/);
+ assert.match(section.innerHTML,/08:01喝奶180ml。/);
 });

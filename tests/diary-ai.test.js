@@ -245,11 +245,17 @@ test('AI config persists across fresh browser sessions, remains removable, and n
   assert.equal(readAiConfig(local,store()),null);
 });
 test('AI error categories preserve safety checks without revealing draft or input',async()=>{
-  const cases=[['08:00喝奶200ml。12:00小米粥，80g。','amount_check',[{time:'08:00',expected:['180ml'],actual:['200ml']}]],['08:01喝奶180ml。12:00小米粥，80g。','time_check'],['12:00小米粥，80g。08:00喝奶180ml。','order_check'],['08:00喝奶180ml。12:00小米粥，80g。是吗？好吗？对吗？','question_check'],['08:00喝奶180ml。12:00小米粥，80g。坐上餐椅。','scene_check']];
-  for(const [body,error,amountDiff] of cases){
+  const cases=[
+    ['08:00喝奶200ml。12:00小米粥，80g。','amount_check',{amountDiff:[{time:'08:00',expected:['180ml'],actual:['200ml']}]}],
+    ['08:01喝奶180ml。12:00小米粥，80g。','time_check',{checkDetail:{kind:'time',missing:['08:00'],extra:['08:01']}}],
+    ['12:00小米粥，80g。08:00喝奶180ml。','order_check',{checkDetail:{kind:'order',reason:'swapped',expectedBefore:'08:00',expectedAfter:'12:00'}}],
+    ['08:00喝奶180ml。12:00小米粥，80g。是吗？好吗？对吗？','question_check',{checkDetail:{kind:'question',count:3,max:2}}],
+    ['08:00喝奶180ml。12:00小米粥，80g。坐上餐椅。','scene_check',{checkDetail:{kind:'scene',matched:['餐椅']}}]
+  ];
+  for(const [body,error,extra] of cases){
     assert.equal(draftCheckError({title:'一天',body},buildAiDiaryPayload(facts).lines),error);
     const response=await handler(request(),env,{fetcher:async()=>reply(body)});
-    assert.equal(response.status,422);assert.deepEqual(await response.json(),{error,review:{title:'小小日子',body},...(amountDiff?{amountDiff}:{})});
+    assert.equal(response.status,422);assert.deepEqual(await response.json(),{error,review:{title:'小小日子',body},...extra});
   }
   for(const [status,error,pattern] of [[422,'incomplete',/模型输出未完成/],[422,'amount_check',/数量与时间线不符/],[422,'time_check',/时间与时间线不符/],[403,'access',/访问码不正确/],[403,'free_tier_or_access',/Qwen 免费额度/],[422,'__proto__',/草稿未通过检查/]]){
     await assert.rejects(()=>generateAiDiary(facts,{style:'parent',config,confirm:()=>true,fetcher:async()=>Response.json({error},{status})}),pattern);
@@ -491,4 +497,122 @@ test('exact decimal normalization rejects high-precision drift and handles exact
   assert.equal(draftCheckError({title:'奶量',body:'08:00喝奶0.29升。'},milk),null);
   assert.equal(draftCheckError({title:'奶量',body:'08:00喝奶0.29000000000000001升。'},milk),'amount_check');
   assert.equal(draftCheckError({title:'奶量',body:'08:00喝奶-0.29升。'},milk),'amount_check');
+});
+
+test('worker 422 emits safe structured details for time, order, question, scene and large amount diffs without changing validation outcomes',async()=>{
+  // time_check: unparseable draft clock and unparseable input clock
+  const unparseableDraftRes=await handler(request(),env,{fetcher:async()=>reply('下午0点喝奶180ml。12:00小米粥，80g。')});
+  assert.equal(unparseableDraftRes.status,422);
+  assert.deepEqual((await unparseableDraftRes.json()).checkDetail,{kind:'time',unparseable:'draft'});
+
+  const unparseableInputReq=request(config.token,origin,{style:'parent',lines:['25:00 喝奶 180ml']});
+  const unparseableInputRes=await handler(unparseableInputReq,env,{fetcher:async()=>reply('08:00喝奶180ml。')});
+  assert.equal(unparseableInputRes.status,422);
+  assert.deepEqual((await unparseableInputRes.json()).checkDetail,{kind:'time',unparseable:'input'});
+
+  // order_check: same timestamp not appearing in order after an intermediate event
+  const repeatTimeLines=['08:00 喝奶 180ml','12:00 实际餐食：小米粥','08:00 补充记录'];
+  const repeatOrderRes=await handler(request(config.token,origin,{style:'parent',lines:repeatTimeLines}),env,{fetcher:async()=>reply('08:00喝奶180ml，12:00吃小米粥。')});
+  assert.equal(repeatOrderRes.status,422);
+  assert.deepEqual((await repeatOrderRes.json()).checkDetail,{kind:'order',reason:'same_time',time:'08:00',after:'12:00'});
+
+  // question_check: actual count
+  const qRes=await handler(request(),env,{fetcher:async()=>reply('08:00喝奶180ml。12:00小米粥，80g。真的吗？好喝吗？喜欢吗？明天还吃吗？')});
+  assert.equal(qRes.status,422);
+  assert.deepEqual((await qRes.json()).checkDetail,{kind:'question',count:4,max:2});
+
+  // scene_check: whitelist hits only
+  const sRes=await handler(request(),env,{fetcher:async()=>reply('08:00喝奶180ml。12:00小米粥，80g。坐上餐椅，睡得香。')});
+  assert.equal(sRes.status,422);
+  assert.deepEqual((await sRes.json()).checkDetail,{kind:'scene',matched:['餐椅','睡得香']});
+});
+
+test('client strictly validates structured 422 details, caps large amountDiff batches without dropping them, and falls back safely on legacy or untrusted payloads',async()=>{
+  // >20 amountDiff items: keep concrete details, cap display, report remaining count
+  const manyDiff=Array.from({length:22},(_,i)=>({
+    time:String(Math.floor(i/2)+8).padStart(2,'0')+':'+(i%2?'30':'00'),
+    expected:[`${100+i}ml`],
+    actual:[`${200+i}ml`]
+  }));
+  await assert.rejects(()=>generateAiDiary(facts,{style:'parent',config,confirm:()=>true,fetcher:async()=>Response.json({error:'amount_check',amountDiff:manyDiff,review:{title:'待查',body:'08:00喝奶200ml。'}},{status:422})}),e=>{
+    assert.match(e.message,/数量与时间线不符/);
+    assert.match(e.message,/原稿保留/);
+    assert.match(e.message,/08:00 应为 100ml（草稿为 200ml）/);
+    assert.match(e.message,/另有 16 处数量差异/);
+    assert.equal(e.review.body,'08:00喝奶200ml。');
+    return true;
+  });
+
+  // Legacy server (no checkDetail/amountDiff) falls back to understandable Chinese messages
+  for(const [error,expected] of [
+    ['time_check','AI 时间与时间线不符，原稿保留。'],
+    ['order_check','AI 事件顺序与时间线不符，原稿保留。'],
+    ['question_check','AI 问句过多，原稿保留。'],
+    ['scene_check','AI 草稿含未记录的场景，原稿保留。'],
+    ['amount_check','AI 数量与时间线不符，原稿保留。']
+  ]){
+    await assert.rejects(()=>generateAiDiary(facts,{style:'parent',config,confirm:()=>true,fetcher:async()=>Response.json({error,review:{title:'旧',body:'正文'}},{status:422})}),e=>{
+      assert.equal(e.message,expected);
+      assert.equal(e.review.body,'正文');
+      return true;
+    });
+  }
+
+  // Untrusted / injected server text must never pass through
+  const untrustedCases=[
+    ['time_check',{kind:'time',missing:['<script>alert(1)</script>'],extra:[]},'AI 时间与时间线不符，原稿保留。'],
+    ['time_check',{kind:'time',missing:['25:99'],extra:[]},'AI 时间与时间线不符，原稿保留。'],
+    ['time_check',{kind:'time',unparseable:'__proto__'},'AI 时间与时间线不符，原稿保留。'],
+    ['order_check',{kind:'order',reason:'swapped',expectedBefore:'08:00',expectedAfter:'bad'},'AI 事件顺序与时间线不符，原稿保留。'],
+    ['question_check',{kind:'question',count:'3<script>',max:2},'AI 问句过多，原稿保留。'],
+    ['question_check',{kind:'question',count:1,max:2},'AI 问句过多，原稿保留。'],
+    ['scene_check',{kind:'scene',matched:['任意服务端文本']},'AI 草稿含未记录的场景，原稿保留。'],
+    ['scene_check',{kind:'scene',matched:['餐椅','任意服务端文本']},'AI 草稿含未记录的场景，原稿保留。']
+  ];
+  for(const [error,checkDetail,expected] of untrustedCases){
+    await assert.rejects(()=>generateAiDiary(facts,{style:'parent',config,confirm:()=>true,fetcher:async()=>Response.json({error,checkDetail,review:{title:'旧',body:'正文'}},{status:422})}),e=>{
+      assert.equal(e.message,expected);
+      assert.doesNotMatch(e.message,/script|任意服务端文本|__proto__|25:99/);
+      return true;
+    });
+  }
+});
+
+test('real worker through client to session surfaces concrete time, order, question and scene reasons while preserving original draft and review',async()=>{
+  const runCase=async wrongBody=>{
+    const r=new MemoryRepository({babies:[{id:'secret-id',name:'小团子'}]});
+    const session=createDiarySession({
+      repository:r,now:()=>new Date(2026,11,24,23),confirm:()=>true,build:async()=>facts,
+      generateAI:async(f,opts)=>generateAiDiary(f,{...opts,config,confirm:()=>true,fetcher:async(url,init)=>{
+        const req=new Request(url,{method:init.method,headers:{...init.headers,Origin:origin,'CF-Connecting-IP':'192.0.2.3'},body:init.body});
+        return handler(req,env,{fetcher:async()=>reply(wrongBody)});
+      }})
+    });
+    await session.setBaby('secret-id','小团子');
+    session.edit('title','原稿标题');session.edit('body','原稿正文');await session.save();
+    assert.equal(await session.generateDraft('ai'),false);
+    const st=session.state();
+    assert.equal(st.title,'原稿标题');assert.equal(st.body,'原稿正文');assert.equal(st.dirty,false);
+    assert.equal(st.review?.body,wrongBody);
+    return st;
+  };
+
+  const timeSt=await runCase('08:01喝奶180ml。12:00小米粥，80g。');
+  assert.match(timeSt.error,/时间与时间线不符/);
+  assert.match(timeSt.error,/原稿保留/);
+  assert.match(timeSt.error,/08:00/);
+  assert.match(timeSt.error,/08:01/);
+  assert.ok(timeSt.error.includes('\n'));
+
+  const orderSt=await runCase('12:00小米粥，80g。08:00喝奶180ml。');
+  assert.match(orderSt.error,/事件顺序与时间线不符/);
+  assert.match(orderSt.error,/08:00.*12:00/);
+
+  const qSt=await runCase('08:00喝奶180ml。12:00小米粥，80g。是吗？好吗？对吗？');
+  assert.match(qSt.error,/问句过多/);
+  assert.match(qSt.error,/3/);
+
+  const sceneSt=await runCase('08:00喝奶180ml。12:00小米粥，80g。坐上餐椅。');
+  assert.match(sceneSt.error,/草稿含未记录的场景/);
+  assert.match(sceneSt.error,/餐椅/);
 });

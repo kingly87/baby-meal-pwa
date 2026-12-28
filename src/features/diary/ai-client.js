@@ -3,21 +3,85 @@ export const AI_CONFIG_KEY='baby-diary-ai-device-v1';
 const sessionKey='baby-diary-ai-session-v1';
 const NAME_MARKER='【宝宝称呼】';
 const AMOUNT_TOKEN_RE=/^(?:\d+(?:\.\d+)?(?:ml|g|分钟|份|碗|勺)|无效)$/;
-const TIME_TOKEN_RE=/^\d{2}:\d{2}$/;
+const TIME_TOKEN_RE=/^(?:[01]\d|2[0-3]):[0-5]\d$/;
+const MAX_AMOUNT_DIFF_ITEMS=6;
+const MAX_AMOUNT_TOKENS_PER_ITEM=6;
+const MAX_TIME_ITEMS=6;
+const SCENE_WHITELIST=new Set(['清晨的阳光','阳光正好','落在你的脸上','餐椅','摸了摸','肚子微微鼓起','咂了咂嘴','眼神里','眼神中','睡得香','第一次尝试']);
+function formatTokenList(list){
+  if(!list.length)return '无';
+  if(list.length<=MAX_AMOUNT_TOKENS_PER_ITEM)return list.join('、');
+  return list.slice(0,MAX_AMOUNT_TOKENS_PER_ITEM).join('、')+` 等共 ${list.length} 项`;
+}
 function formatAmountDiff(diff){
-  if(!Array.isArray(diff)||!diff.length||diff.length>20)return '';
-  const parts=[];
+  if(!Array.isArray(diff)||!diff.length||diff.length>100)return '';
+  const valid=[];
   for(const item of diff){
     if(!item||typeof item!=='object'||Array.isArray(item))return '';
     const time=item.time===null?null:(typeof item.time==='string'&&TIME_TOKEN_RE.test(item.time)?item.time:undefined);
-    if(time===undefined||!Array.isArray(item.expected)||!Array.isArray(item.actual)||item.expected.length>10||item.actual.length>10)return '';
+    if(time===undefined||!Array.isArray(item.expected)||!Array.isArray(item.actual)||item.expected.length>60||item.actual.length>60)return '';
     if(!item.expected.every(x=>typeof x==='string'&&AMOUNT_TOKEN_RE.test(x))||!item.actual.every(x=>typeof x==='string'&&AMOUNT_TOKEN_RE.test(x)))return '';
-    const label=time||'其他';
-    const expected=item.expected.length?item.expected.join('、'):'无';
-    const actual=item.actual.length?item.actual.join('、'):'无';
-    parts.push(`${label} 应为 ${expected}（草稿为 ${actual}）`);
+    valid.push({time,expected:item.expected,actual:item.actual});
   }
-  return parts.join('；');
+  const shown=valid.slice(0,MAX_AMOUNT_DIFF_ITEMS).map(item=>{
+    const label=item.time||'其他';
+    return `${label} 应为 ${formatTokenList(item.expected)}（草稿为 ${formatTokenList(item.actual)}）`;
+  });
+  const remaining=valid.length-shown.length;
+  if(remaining>0)shown.push(`另有 ${remaining} 处数量差异未展开`);
+  return shown.join('\n');
+}
+function isSafeTimeList(list){
+  return Array.isArray(list)&&list.length<=100&&list.every(x=>typeof x==='string'&&TIME_TOKEN_RE.test(x));
+}
+function formatTimeList(list){
+  const shown=list.slice(0,MAX_TIME_ITEMS).join('、');
+  const remaining=list.length-MAX_TIME_ITEMS;
+  return remaining>0?`${shown}（另有 ${remaining} 个）`:shown;
+}
+function formatCheckDetail(error,detail){
+  if(!detail||typeof detail!=='object'||Array.isArray(detail))return '';
+  if(error==='time_check'){
+    if(detail.kind!=='time')return '';
+    if(Object.hasOwn(detail,'unparseable')){
+      const map={input:'原记录中有无法解析的时间',draft:'草稿中有无法解析的时间',both:'原记录和草稿中均有无法解析的时间'};
+      return Object.hasOwn(map,detail.unparseable)?map[detail.unparseable]:'';
+    }
+    if(!isSafeTimeList(detail.missing)||!isSafeTimeList(detail.extra))return '';
+    const missing=[...new Set(detail.missing)],extra=[...new Set(detail.extra)];
+    if(!missing.length&&!extra.length)return '';
+    const lines=[];
+    if(missing.length)lines.push('缺少时间：'+formatTimeList(missing));
+    if(extra.length)lines.push('多出时间：'+formatTimeList(extra));
+    return lines.join('\n');
+  }
+  if(error==='order_check'){
+    if(detail.kind!=='order')return '';
+    if(detail.reason==='swapped'){
+      if(typeof detail.expectedBefore!=='string'||!TIME_TOKEN_RE.test(detail.expectedBefore)||typeof detail.expectedAfter!=='string'||!TIME_TOKEN_RE.test(detail.expectedAfter)||detail.expectedBefore===detail.expectedAfter)return '';
+      return `${detail.expectedBefore} 与 ${detail.expectedAfter} 先后颠倒（应先 ${detail.expectedBefore} 后 ${detail.expectedAfter}）`;
+    }
+    if(detail.reason==='same_time'){
+      if(typeof detail.time!=='string'||!TIME_TOKEN_RE.test(detail.time))return '';
+      if(detail.after===undefined||detail.after===null||detail.after===detail.time)return `同一时间 ${detail.time} 未按序出现`;
+      if(typeof detail.after!=='string'||!TIME_TOKEN_RE.test(detail.after))return '';
+      return `同一时间 ${detail.time} 未在 ${detail.after} 后按序出现`;
+    }
+    return '';
+  }
+  if(error==='question_check'){
+    if(detail.kind!=='question')return '';
+    const max=detail.max===undefined?2:detail.max;
+    if(!Number.isSafeInteger(detail.count)||!Number.isSafeInteger(max)||max<0||max>10||detail.count<=max||detail.count>1000)return '';
+    return `草稿包含 ${detail.count} 个问句（最多 ${max} 个）`;
+  }
+  if(error==='scene_check'){
+    if(detail.kind!=='scene'||!Array.isArray(detail.matched)||!detail.matched.length||detail.matched.length>20)return '';
+    if(!detail.matched.every(x=>typeof x==='string'&&SCENE_WHITELIST.has(x)))return '';
+    const matched=[...new Set(detail.matched)];
+    return '命中未记录场景词：'+matched.join('、');
+  }
+  return '';
 }
 function applyLocalName(draft,babyName){
   const name=String(babyName||'').trim().slice(0,40)||'宝宝';
@@ -64,9 +128,9 @@ export async function generateAiDiary(facts,{style,confirm=globalThis.confirm,co
   try{response=await fetcher(normalized.endpoint,{method:'POST',redirect:'error',credentials:'omit',headers:{'Content-Type':'application/json','Authorization':'Bearer '+normalized.token},body:JSON.stringify(payload),signal:AbortSignal.timeout(45000)})}
   catch{throw new Error('AI 服务暂时无法连接，草稿未变更。')}
   if(!response.ok){
-    let error,review,amountDiff;
+    let error,review,amountDiff,checkDetail;
     if([400,403,422,429,502,503].includes(response.status)){
-      try{const result=await response.json();error=result?.error;review=result?.review;amountDiff=result?.amountDiff}catch{/* Non-JSON gateway errors remain generic. */}
+      try{const result=await response.json();error=result?.error;review=result?.review;amountDiff=result?.amountDiff;checkDetail=result?.checkDetail}catch{/* Non-JSON gateway errors remain generic. */}
     }
     if(response.status===429){
       if(error==='rate_limited')throw new Error('AI 请求过于频繁，请等约一分钟后手动重试；原稿保留。');
@@ -84,8 +148,8 @@ export async function generateAiDiary(facts,{style,confirm=globalThis.confirm,co
     if(response.status===422){
       const reasons={incomplete:'模型输出未完成',format_check:'模型返回格式异常',question_check:'问句过多',scene_check:'草稿含未记录的场景',amount_check:'数量与时间线不符',time_check:'时间与时间线不符',order_check:'事件顺序与时间线不符',facts_or_style_check:'时间、数量或问句检查未通过'};
       const reason=Object.hasOwn(reasons,error)?reasons[error]:'草稿未通过检查';
-      const diffText=error==='amount_check'?formatAmountDiff(amountDiff):'';
-      const failure=new Error(diffText?'AI '+reason+'：'+diffText+'；原稿保留。':'AI '+reason+'，原稿保留。');
+      const detailText=error==='amount_check'?formatAmountDiff(amountDiff):formatCheckDetail(error,checkDetail);
+      const failure=new Error(detailText?'AI '+reason+'，原稿保留。\n'+detailText:'AI '+reason+'，原稿保留。');
       if(['question_check','scene_check','amount_check','time_check','order_check'].includes(error)&&typeof review?.title==='string'&&typeof review?.body==='string'&&review.title.trim()&&review.body.trim()&&review.title.length<=120&&review.body.length<=3000){
         failure.review=applyLocalName(review,facts.babyName);
       }

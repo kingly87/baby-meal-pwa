@@ -181,16 +181,24 @@ function arrayEqual(a,b){
 }
 function checkDraft(value,lines){
   if(!value||typeof value.title!=='string'||typeof value.body!=='string'||!value.title.trim()||!value.body.trim()||value.title.length>120||value.body.length>3000)return {error:'format_check'};
-  if((value.body.match(/[？?]/g)||[]).length>2)return {error:'question_check'};
+  const questionCount=(value.body.match(/[？?]/g)||[]).length;
+  if(questionCount>2)return {error:'question_check',detail:{kind:'question',count:questionCount,max:2}};
   const body=value.body;
   const input=lines.join(' ');
   // Reject a small set of clearly invented concrete scene details; never treat this as a complete fact checker.
   const sceneDetails=['清晨的阳光','阳光正好','落在你的脸上','餐椅','摸了摸','肚子微微鼓起','咂了咂嘴','眼神里','眼神中','睡得香','第一次尝试'];
-  if(sceneDetails.some(detail=>(value.title+body).includes(detail)&&!input.includes(detail)))return {error:'scene_check'};
+  const matchedScenes=sceneDetails.filter(detail=>(value.title+body).includes(detail)&&!input.includes(detail));
+  if(matchedScenes.length)return {error:'scene_check',detail:{kind:'scene',matched:matchedScenes}};
   // Preserve exact numbers and all input timestamps; format can change, not meaning.
   const expectedTimes=diaryTimeTokens(input),actualTimes=diaryTimeTokens(body,{inheritDaypart:true});
-  if(!expectedTimes||!actualTimes)return {error:'time_check'};
-  if(expectedTimes.some(t=>!actualTimes.some(a=>a.value===t.value))||actualTimes.some(t=>!expectedTimes.some(a=>a.value===t.value)))return {error:'time_check'};
+  if(!expectedTimes||!actualTimes){
+    const unparseable=!expectedTimes&&!actualTimes?'both':!expectedTimes?'input':'draft';
+    return {error:'time_check',detail:{kind:'time',unparseable}};
+  }
+  const expectedSet=new Set(expectedTimes.map(t=>t.value)),actualSet=new Set(actualTimes.map(t=>t.value));
+  const missing=[...expectedSet].filter(t=>!actualSet.has(t));
+  const extra=[...actualSet].filter(t=>!expectedSet.has(t));
+  if(missing.length||extra.length)return {error:'time_check',detail:{kind:'time',missing,extra}};
   const runs=[],untimedExpected=[];
   for(const line of lines){
     const time=/^\d{2}:\d{2}/.exec(line)?.[0];
@@ -212,7 +220,14 @@ function checkDraft(value,lines){
     const run=runs[runId];
     run.drinkBound=run.items.length>1&&run.items.some(it=>it.drinkKind==='milk')&&run.items.some(it=>it.drinkKind==='water');
     const found=actualTimes.findIndex((t,i)=>i>=offset&&t.value===run.time);
-    if(found<0)return {error:'order_check'};
+    if(found<0){
+      const prevTime=runId>0?runs[runId-1].time:null;
+      const repeated=runs.slice(0,runId).some(r=>r.time===run.time);
+      const detail=repeated||!prevTime||prevTime===run.time
+        ?{kind:'order',reason:'same_time',time:run.time,...(prevTime&&prevTime!==run.time?{after:prevTime}:{})}
+        :{kind:'order',reason:'swapped',expectedBefore:prevTime,expectedAfter:run.time};
+      return {error:'order_check',detail};
+    }
     if(run.items.length===1){
       const item=run.items[0];
       groups.push({runId,drinkBound:run.drinkBound,time:run.time,expected:[...item.expected],refTimes:[...item.refTimes],timeIdx:found,pos:actualTimes[found].index});
@@ -461,6 +476,7 @@ export async function handler(request,env,{fetcher=fetch}={}){
       if(check.error==='format_check')return json(422,{error:check.error},cors);
       const body={error:check.error,review:{title:draft.title.trim(),body:draft.body.trim()}};
       if(check.error==='amount_check'&&Array.isArray(check.amountDiff)&&check.amountDiff.length)body.amountDiff=check.amountDiff;
+      if(check.detail)body.checkDetail=check.detail;
       return json(422,body,cors);
     }
     return json(200,{title:draft.title.trim(),body:draft.body.trim()},cors);
