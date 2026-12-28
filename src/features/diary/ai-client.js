@@ -2,6 +2,23 @@ import {buildAiDiaryPayload} from './writer.js';
 export const AI_CONFIG_KEY='baby-diary-ai-device-v1';
 const sessionKey='baby-diary-ai-session-v1';
 const NAME_MARKER='【宝宝称呼】';
+const AMOUNT_TOKEN_RE=/^(?:\d+(?:\.\d+)?(?:ml|g|分钟|份|碗|勺)|无效)$/;
+const TIME_TOKEN_RE=/^\d{2}:\d{2}$/;
+function formatAmountDiff(diff){
+  if(!Array.isArray(diff)||!diff.length||diff.length>20)return '';
+  const parts=[];
+  for(const item of diff){
+    if(!item||typeof item!=='object'||Array.isArray(item))return '';
+    const time=item.time===null?null:(typeof item.time==='string'&&TIME_TOKEN_RE.test(item.time)?item.time:undefined);
+    if(time===undefined||!Array.isArray(item.expected)||!Array.isArray(item.actual)||item.expected.length>10||item.actual.length>10)return '';
+    if(!item.expected.every(x=>typeof x==='string'&&AMOUNT_TOKEN_RE.test(x))||!item.actual.every(x=>typeof x==='string'&&AMOUNT_TOKEN_RE.test(x)))return '';
+    const label=time||'其他';
+    const expected=item.expected.length?item.expected.join('、'):'无';
+    const actual=item.actual.length?item.actual.join('、'):'无';
+    parts.push(`${label} 应为 ${expected}（草稿为 ${actual}）`);
+  }
+  return parts.join('；');
+}
 function applyLocalName(draft,babyName){
   const name=String(babyName||'').trim().slice(0,40)||'宝宝';
   const replace=text=>text.replaceAll(NAME_MARKER,()=>name);
@@ -47,9 +64,9 @@ export async function generateAiDiary(facts,{style,confirm=globalThis.confirm,co
   try{response=await fetcher(normalized.endpoint,{method:'POST',redirect:'error',credentials:'omit',headers:{'Content-Type':'application/json','Authorization':'Bearer '+normalized.token},body:JSON.stringify(payload),signal:AbortSignal.timeout(45000)})}
   catch{throw new Error('AI 服务暂时无法连接，草稿未变更。')}
   if(!response.ok){
-    let error,review;
+    let error,review,amountDiff;
     if([400,403,422,429,502,503].includes(response.status)){
-      try{const result=await response.json();error=result?.error;review=result?.review}catch{/* Non-JSON gateway errors remain generic. */}
+      try{const result=await response.json();error=result?.error;review=result?.review;amountDiff=result?.amountDiff}catch{/* Non-JSON gateway errors remain generic. */}
     }
     if(response.status===429){
       if(error==='rate_limited')throw new Error('AI 请求过于频繁，请等约一分钟后手动重试；原稿保留。');
@@ -67,7 +84,8 @@ export async function generateAiDiary(facts,{style,confirm=globalThis.confirm,co
     if(response.status===422){
       const reasons={incomplete:'模型输出未完成',format_check:'模型返回格式异常',question_check:'问句过多',scene_check:'草稿含未记录的场景',amount_check:'数量与时间线不符',time_check:'时间与时间线不符',order_check:'事件顺序与时间线不符',facts_or_style_check:'时间、数量或问句检查未通过'};
       const reason=Object.hasOwn(reasons,error)?reasons[error]:'草稿未通过检查';
-      const failure=new Error('AI '+reason+'，原稿保留。');
+      const diffText=error==='amount_check'?formatAmountDiff(amountDiff):'';
+      const failure=new Error(diffText?'AI '+reason+'：'+diffText+'；原稿保留。':'AI '+reason+'，原稿保留。');
       if(['question_check','scene_check','amount_check','time_check','order_check'].includes(error)&&typeof review?.title==='string'&&typeof review?.body==='string'&&review.title.trim()&&review.body.trim()&&review.title.length<=120&&review.body.length<=3000){
         failure.review=applyLocalName(review,facts.babyName);
       }

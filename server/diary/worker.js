@@ -68,38 +68,292 @@ function diaryTimeTokens(text,{inheritDaypart=false}={}){
   }
   return out;
 }
-function diaryAmountTokens(text){
-  const re=/(?<![\d.零〇一二两三四五六七八九十百千])(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千]+)\s*(?:ml|毫升|g|克|个?小时|分钟)/giu;
-  return [...text.normalize('NFKC').matchAll(re)].map(m=>{
-    const [,raw,unit]=/^(.+?)\s*(ml|毫升|g|克|个?小时|分钟)$/iu.exec(m[0]);
-    return String(diaryNumber(raw.trim()))+unit.toLowerCase().replace('毫升','ml').replace('克','g').replace('个小时','小时');
+const amountNumPattern='[-−]?(?:\\d+(?:\\.\\d+)?|[零〇一二两三四五六七八九十百千]+)';
+const amountTokenRe=new RegExp('(?<![\\d.零〇一二两三四五六七八九十百千])(?:'
+  +'('+amountNumPattern+')\\s*个?小时\\s*(?:零|〇)?('+amountNumPattern+')\\s*分钟?'
+  +'|('+amountNumPattern+')\\s*个半\\s*小时'
+  +'|('+amountNumPattern+')\\s*个?小时半'
+  +'|(?<![个])([-−]?半)\\s*个?小时'
+  +'|('+amountNumPattern+')\\s*个?小时'
+  +'|('+amountNumPattern+')\\s*分钟'
+  +'|('+amountNumPattern+')\\s*(碗|勺|份|升)半'
+  +'|(?<![个])([-−]?半)\\s*(碗|勺|份|升)'
+  +'|('+amountNumPattern+')\\s*(ml|毫升|g|克|份|碗|勺|升)(?![a-zA-Z])'
+  +')','giu');
+const HALF_DEC={num:5n,scale:1};
+function parseExactDecimal(raw){
+  const text=String(raw||'').trim();
+  if(!text||text.startsWith('-')||text.startsWith('−'))return null;
+  if(/^\d+(?:\.\d+)?$/.test(text)){
+    const dot=text.indexOf('.');
+    if(dot<0)return {num:BigInt(text),scale:0};
+    const intPart=text.slice(0,dot),fracPart=text.slice(dot+1);
+    return {num:BigInt(intPart+fracPart),scale:fracPart.length};
+  }
+  const n=diaryNumber(text);
+  return Number.isInteger(n)&&n>=0?{num:BigInt(n),scale:0}:null;
+}
+function addDec(a,b){
+  const scale=Math.max(a.scale,b.scale);
+  return {num:a.num*(10n**BigInt(scale-a.scale))+b.num*(10n**BigInt(scale-b.scale)),scale};
+}
+function mulIntDec(a,k){
+  return {num:a.num*k,scale:a.scale};
+}
+function formatDec(d,unit){
+  if(!d||d.num<0n)return '无效';
+  let s=d.num.toString();
+  if(d.scale===0)return s+unit;
+  if(s.length<=d.scale)s='0'.repeat(d.scale-s.length+1)+s;
+  const split=s.length-d.scale;
+  const intPart=s.slice(0,split);
+  const fracPart=s.slice(split).replace(/0+$/,'');
+  return (fracPart?intPart+'.'+fracPart:intPart)+unit;
+}
+function diaryAmountEntries(text){
+  const normalized=text.normalize('NFKC');
+  return [...normalized.matchAll(amountTokenRe)].map(m=>{
+    let value;
+    if(m[1]!==undefined&&m[2]!==undefined){
+      const h=parseExactDecimal(m[1]),min=parseExactDecimal(m[2]);
+      value=h&&min?formatDec(addDec(mulIntDec(h,60n),min),'分钟'):'无效';
+    }else if(m[3]!==undefined){
+      const h=parseExactDecimal(m[3]);
+      value=h?formatDec(mulIntDec(addDec(h,HALF_DEC),60n),'分钟'):'无效';
+    }else if(m[4]!==undefined){
+      const h=parseExactDecimal(m[4]);
+      value=h?formatDec(mulIntDec(addDec(h,HALF_DEC),60n),'分钟'):'无效';
+    }else if(m[5]!==undefined){
+      value=m[5]==='半'?'30分钟':'无效';
+    }else if(m[6]!==undefined){
+      const h=parseExactDecimal(m[6]);
+      value=h?formatDec(mulIntDec(h,60n),'分钟'):'无效';
+    }else if(m[7]!==undefined){
+      const min=parseExactDecimal(m[7]);
+      value=min?formatDec(min,'分钟'):'无效';
+    }else if(m[8]!==undefined&&m[9]!==undefined){
+      const v=parseExactDecimal(m[8]);
+      value=!v?'无效':m[9]==='升'?formatDec(mulIntDec(addDec(v,HALF_DEC),1000n),'ml'):formatDec(addDec(v,HALF_DEC),m[9]);
+    }else if(m[10]!==undefined&&m[11]!==undefined){
+      value=m[10]!=='半'?'无效':m[11]==='升'?'500ml':'0.5'+m[11];
+    }else{
+      const v=parseExactDecimal(m[12]);
+      const rawUnit=m[13].toLowerCase();
+      if(!v)value='无效';
+      else if(rawUnit==='升')value=formatDec(mulIntDec(v,1000n),'ml');
+      else value=formatDec(v,rawUnit.replace('毫升','ml').replace('克','g'));
+    }
+    return {value,start:m.index,end:m.index+m[0].length};
   });
 }
-export function draftCheckError(value,lines){
-  if(!value||typeof value.title!=='string'||typeof value.body!=='string'||!value.title.trim()||!value.body.trim()||value.title.length>120||value.body.length>3000)return 'format_check';
-  if((value.body.match(/[？?]/g)||[]).length>2)return 'question_check';
+function diaryAmountTokens(text){
+  return diaryAmountEntries(text).map(e=>e.value);
+}
+function lineDrinkKind(line,amounts){
+  if(!amounts.some(a=>a.endsWith('ml')))return null;
+  const hasMilk=/奶|母乳/.test(line),hasWater=/水/.test(line);
+  if(hasMilk&&!hasWater)return 'milk';
+  if(hasWater&&!hasMilk)return 'water';
+  return null;
+}
+function classifyDrinkToken(seg,tokens,idx){
+  if(!tokens[idx].value.endsWith('ml'))return 'other';
+  const leftBound=idx>0?tokens[idx-1].end:0;
+  const rightBound=idx+1<tokens.length?tokens[idx+1].start:seg.length;
+  let before=seg.slice(leftBound,tokens[idx].start);
+  const after=seg.slice(tokens[idx].end,rightBound);
+  if(idx>0){
+    const sepRe=/[，,。；;、\n和与及并又再]/g;
+    let lastSep=-1;
+    for(const m of before.matchAll(sepRe))lastSep=m.index+m[0].length;
+    if(lastSep>=0)before=before.slice(lastSep);
+    else before=before.replace(/^\s*(?:的)?(?:母乳|配方奶|牛奶|奶粉|奶|温水|白开水|开水|水)/,'');
+  }
+  const afterClause=after.split(/[，,。；;、\n和与及并又再喝]/,1)[0];
+  const local=before+' '+afterClause;
+  const hasMilk=/奶|母乳/.test(local),hasWater=/水/.test(local);
+  if(hasMilk&&!hasWater)return 'milk';
+  if(hasWater&&!hasMilk)return 'water';
+  return 'ambiguous';
+}
+function arrayEqual(a,b){
+  return a.length===b.length&&a.every((v,i)=>v===b[i]);
+}
+function checkDraft(value,lines){
+  if(!value||typeof value.title!=='string'||typeof value.body!=='string'||!value.title.trim()||!value.body.trim()||value.title.length>120||value.body.length>3000)return {error:'format_check'};
+  if((value.body.match(/[？?]/g)||[]).length>2)return {error:'question_check'};
   const body=value.body;
   const input=lines.join(' ');
   // Reject a small set of clearly invented concrete scene details; never treat this as a complete fact checker.
   const sceneDetails=['清晨的阳光','阳光正好','落在你的脸上','餐椅','摸了摸','肚子微微鼓起','咂了咂嘴','眼神里','眼神中','睡得香','第一次尝试'];
-  if(sceneDetails.some(detail=>(value.title+body).includes(detail)&&!input.includes(detail)))return 'scene_check';
+  if(sceneDetails.some(detail=>(value.title+body).includes(detail)&&!input.includes(detail)))return {error:'scene_check'};
   // Preserve exact numbers and all input timestamps; format can change, not meaning.
-  const required=diaryAmountTokens(input),actual=diaryAmountTokens(body);
-  if([...required,...actual].some(t=>t.startsWith('NaN'))||required.some(t=>!actual.includes(t))||actual.some(t=>!required.includes(t)))return 'amount_check';
   const expectedTimes=diaryTimeTokens(input),actualTimes=diaryTimeTokens(body,{inheritDaypart:true});
-  if(!expectedTimes||!actualTimes)return 'time_check';
-  if(expectedTimes.some(t=>!actualTimes.some(a=>a.value===t.value))||actualTimes.some(t=>!expectedTimes.some(a=>a.value===t.value)))return 'time_check';
-  let offset=0;
+  if(!expectedTimes||!actualTimes)return {error:'time_check'};
+  if(expectedTimes.some(t=>!actualTimes.some(a=>a.value===t.value))||actualTimes.some(t=>!expectedTimes.some(a=>a.value===t.value)))return {error:'time_check'};
+  const runs=[],untimedExpected=[];
   for(const line of lines){
     const time=/^\d{2}:\d{2}/.exec(line)?.[0];
+    const amounts=diaryAmountTokens(line);
     if(time){
-      const found=actualTimes.findIndex((t,i)=>i>=offset&&t.value===time);
-      if(found<0)return 'order_check';
-      offset=found;
+      const lineTimes=(diaryTimeTokens(line)||[]).map(t=>t.value);
+      const refTimes=lineTimes.slice(1);
+      const item={time,expected:amounts,refTimes,drinkKind:lineDrinkKind(line,amounts)};
+      const prev=runs[runs.length-1];
+      if(prev&&prev.time===time)prev.items.push(item);
+      else runs.push({time,items:[item]});
+    }else{
+      untimedExpected.push(...amounts);
     }
   }
+  const groups=[];
+  let offset=0;
+  for(let runId=0;runId<runs.length;runId++){
+    const run=runs[runId];
+    run.drinkBound=run.items.length>1&&run.items.some(it=>it.drinkKind==='milk')&&run.items.some(it=>it.drinkKind==='water');
+    const found=actualTimes.findIndex((t,i)=>i>=offset&&t.value===run.time);
+    if(found<0)return {error:'order_check'};
+    if(run.items.length===1){
+      const item=run.items[0];
+      groups.push({runId,drinkBound:run.drinkBound,time:run.time,expected:[...item.expected],refTimes:[...item.refTimes],timeIdx:found,pos:actualTimes[found].index});
+      offset=found+1;
+    }else{
+      const matched=[found];
+      let scan=found+1;
+      while(matched.length<run.items.length&&scan<actualTimes.length&&actualTimes[scan].value===run.time){
+        matched.push(scan);
+        scan++;
+      }
+      if(matched.length===run.items.length){
+        for(let k=0;k<run.items.length;k++){
+          const item=run.items[k],idx=matched[k];
+          groups.push({runId,drinkBound:run.drinkBound,time:run.time,expected:[...item.expected],refTimes:[...item.refTimes],timeIdx:idx,pos:actualTimes[idx].index});
+        }
+        offset=matched[matched.length-1]+1;
+      }else{
+        for(let k=0;k<matched.length-1;k++){
+          const item=run.items[k],idx=matched[k];
+          groups.push({runId,drinkBound:run.drinkBound,time:run.time,expected:[...item.expected],refTimes:[...item.refTimes],timeIdx:idx,pos:actualTimes[idx].index});
+        }
+        const rest=run.items.slice(matched.length-1),lastIdx=matched[matched.length-1];
+        groups.push({
+          runId,
+          drinkBound:run.drinkBound,
+          time:run.time,
+          expected:rest.flatMap(it=>it.expected),
+          refTimes:rest.flatMap(it=>it.refTimes),
+          timeIdx:lastIdx,
+          pos:actualTimes[lastIdx].index
+        });
+        offset=lastIdx+1;
+      }
+    }
+  }
+  const normalizedBody=body.normalize('NFKC');
+  const prefixActual=diaryAmountTokens(groups.length?normalizedBody.slice(0,groups[0].pos):normalizedBody);
+  const amountDiff=[];
+  const unassignedActual=[...prefixActual];
+  const hasUntimed=untimedExpected.length>0;
+  let runSegments=[];
+  for(let i=0;i<groups.length;i++){
+    const group=groups[i];
+    const nextTimeIdx=i+1<groups.length?groups[i+1].timeIdx:actualTimes.length;
+    const nextPos=i+1<groups.length?groups[i+1].pos:normalizedBody.length;
+    const refPool=[...group.refTimes];
+    let cutPos=nextPos;
+    for(let j=group.timeIdx+1;j<nextTimeIdx;j++){
+      const refIdx=refPool.indexOf(actualTimes[j].value);
+      if(refIdx>=0)refPool.splice(refIdx,1);
+      else{cutPos=actualTimes[j].index;break;}
+    }
+    const seg=normalizedBody.slice(group.pos,cutPos);
+    const actualEntries=diaryAmountEntries(seg);
+    const actual=actualEntries.map(e=>e.value);
+    const trailingExtra=cutPos<nextPos?diaryAmountTokens(normalizedBody.slice(cutPos,nextPos)):[];
+    if(!group.drinkBound){
+      const expLen=group.expected.length;
+      const prefixMatch=actual.length>=expLen&&arrayEqual(group.expected,actual.slice(0,expLen));
+      const leftover=prefixMatch?actual.slice(expLen):[];
+      if(group.expected.includes('无效')||actual.includes('无效')||!prefixMatch||(!hasUntimed&&leftover.length)){
+        amountDiff.push({time:group.time,expected:group.expected,actual});
+      }
+      if(hasUntimed&&prefixMatch)unassignedActual.push(...leftover);
+    }else{
+      runSegments.push({group,seg,entries:actualEntries,actual});
+      if(i+1===groups.length||groups[i+1].runId!==group.runId){
+        const run=runs[group.runId];
+        const expectedAll=[],expectedMilk=[],expectedWater=[],expectedOther=[];
+        for(const item of run.items){
+          for(const val of item.expected){
+            expectedAll.push(val);
+            if(item.drinkKind==='milk'&&val.endsWith('ml'))expectedMilk.push(val);
+            else if(item.drinkKind==='water'&&val.endsWith('ml'))expectedWater.push(val);
+            else expectedOther.push(val);
+          }
+        }
+        const actualMilk=[],actualWater=[],actualOther=[],actualAmbiguous=[];
+        for(const s of runSegments){
+          for(let idx=0;idx<s.entries.length;idx++){
+            const k=classifyDrinkToken(s.seg,s.entries,idx);
+            const v=s.entries[idx].value;
+            if(k==='milk')actualMilk.push(v);
+            else if(k==='water')actualWater.push(v);
+            else if(k==='other')actualOther.push(v);
+            else actualAmbiguous.push(v);
+          }
+        }
+        const splitOk=runSegments.length===1||runSegments.every(s=>s.group.expected.length===0||s.actual.length>0);
+        const invalid=expectedAll.includes('无效')||actualMilk.includes('无效')||actualWater.includes('无效')||actualOther.includes('无效')||actualAmbiguous.length>0;
+        const prefixOk=!invalid&&splitOk
+          &&actualMilk.length>=expectedMilk.length&&arrayEqual(expectedMilk,actualMilk.slice(0,expectedMilk.length))
+          &&actualWater.length>=expectedWater.length&&arrayEqual(expectedWater,actualWater.slice(0,expectedWater.length))
+          &&actualOther.length>=expectedOther.length&&arrayEqual(expectedOther,actualOther.slice(0,expectedOther.length));
+        const extra=[...actualMilk.slice(expectedMilk.length),...actualWater.slice(expectedWater.length),...actualOther.slice(expectedOther.length)];
+        if(!prefixOk||(!hasUntimed&&extra.length)){
+          let mi=0,wi=0,oi=0;
+          const slottedActual=[];
+          for(const item of run.items){
+            for(const val of item.expected){
+              if(item.drinkKind==='milk'&&val.endsWith('ml')){if(mi<actualMilk.length)slottedActual.push(actualMilk[mi++])}
+              else if(item.drinkKind==='water'&&val.endsWith('ml')){if(wi<actualWater.length)slottedActual.push(actualWater[wi++])}
+              else{if(oi<actualOther.length)slottedActual.push(actualOther[oi++])}
+            }
+          }
+          slottedActual.push(...actualMilk.slice(mi),...actualWater.slice(wi),...actualOther.slice(oi),...actualAmbiguous.map(()=>'无效'));
+          if(!arrayEqual(expectedAll,slottedActual)){
+            amountDiff.push({time:run.time,expected:expectedAll,actual:slottedActual});
+          }else{
+            const beforeLen=amountDiff.length;
+            if(!arrayEqual(expectedMilk,actualMilk))amountDiff.push({time:run.time,expected:expectedMilk,actual:actualMilk});
+            if(!arrayEqual(expectedWater,actualWater))amountDiff.push({time:run.time,expected:expectedWater,actual:actualWater});
+            if(!arrayEqual(expectedOther,actualOther))amountDiff.push({time:run.time,expected:expectedOther,actual:actualOther});
+            if(actualAmbiguous.length)amountDiff.push({time:run.time,expected:[],actual:actualAmbiguous.map(()=>'无效')});
+            if(amountDiff.length===beforeLen){
+              for(const s of runSegments){
+                if(!arrayEqual(s.group.expected,s.actual))amountDiff.push({time:s.group.time,expected:s.group.expected,actual:s.actual});
+              }
+            }
+          }
+        }else if(hasUntimed&&extra.length){
+          unassignedActual.push(...extra);
+        }
+        runSegments=[];
+      }
+    }
+    if(trailingExtra.length){
+      if(hasUntimed)unassignedActual.push(...trailingExtra);
+      else amountDiff.push({time:null,expected:[],actual:trailingExtra});
+    }
+  }
+  if(!hasUntimed){
+    if(prefixActual.length)amountDiff.unshift({time:null,expected:[],actual:prefixActual});
+  }else if(untimedExpected.includes('无效')||unassignedActual.includes('无效')||!arrayEqual(untimedExpected,unassignedActual)){
+    amountDiff.push({time:null,expected:untimedExpected,actual:unassignedActual});
+  }
+  if(amountDiff.length)return {error:'amount_check',amountDiff};
   return null;
 }
+export function draftCheckError(value,lines){return checkDraft(value,lines)?.error??null}
 export function validateDraft(value,lines){return draftCheckError(value,lines)===null}
 async function sameSecret(incoming,expected){
   if(typeof expected!=='string'||expected.length<24||expected.length>200||typeof incoming!=='string'||incoming.length<24||incoming.length>200)return false;
@@ -202,8 +456,13 @@ export async function handler(request,env,{fetcher=fetch}={}){
     const answer=(await response.json()).choices?.[0];
     if(answer?.finish_reason==='length'||typeof answer?.message?.content!=='string')return json(422,{error:'incomplete'},cors);
     let draft;try{draft=JSON.parse(answer.message.content)}catch{return json(422,{error:'format_check'},cors)}
-    const checkError=draftCheckError(draft,payload.lines);
-    if(checkError)return json(422,checkError==='format_check'?{error:checkError}:{error:checkError,review:{title:draft.title.trim(),body:draft.body.trim()}},cors);
+    const check=checkDraft(draft,payload.lines);
+    if(check){
+      if(check.error==='format_check')return json(422,{error:check.error},cors);
+      const body={error:check.error,review:{title:draft.title.trim(),body:draft.body.trim()}};
+      if(check.error==='amount_check'&&Array.isArray(check.amountDiff)&&check.amountDiff.length)body.amountDiff=check.amountDiff;
+      return json(422,body,cors);
+    }
     return json(200,{title:draft.title.trim(),body:draft.body.trim()},cors);
   }catch{return json(502,{error:'provider_unavailable'},cors)}
 }

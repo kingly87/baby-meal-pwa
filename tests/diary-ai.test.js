@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {buildAiDiaryPayload} from '../src/features/diary/writer.js';
 import {generateAiDiary,validateAiConfig,readAiConfig,saveAiConfig,AI_CONFIG_KEY} from '../src/features/diary/ai-client.js';
 import {createDiarySession} from '../src/ui/diary.js';
+import {getDiary} from '../src/features/diary/repository.js';
 import {handler,DiaryQuota,validateDraft,draftCheckError,MODEL} from '../server/diary/worker.js';
 import {MemoryRepository} from '../src/db.js';
 import {createBackup,resetApplication} from '../src/features/backup/backup.js';
@@ -244,11 +245,11 @@ test('AI config persists across fresh browser sessions, remains removable, and n
   assert.equal(readAiConfig(local,store()),null);
 });
 test('AI error categories preserve safety checks without revealing draft or input',async()=>{
-  const cases=[['08:00喝奶200ml。12:00小米粥，80g。','amount_check'],['08:01喝奶180ml。12:00小米粥，80g。','time_check'],['12:00小米粥，80g。08:00喝奶180ml。','order_check'],['08:00喝奶180ml。12:00小米粥，80g。是吗？好吗？对吗？','question_check'],['08:00喝奶180ml。12:00小米粥，80g。坐上餐椅。','scene_check']];
-  for(const [body,error] of cases){
+  const cases=[['08:00喝奶200ml。12:00小米粥，80g。','amount_check',[{time:'08:00',expected:['180ml'],actual:['200ml']}]],['08:01喝奶180ml。12:00小米粥，80g。','time_check'],['12:00小米粥，80g。08:00喝奶180ml。','order_check'],['08:00喝奶180ml。12:00小米粥，80g。是吗？好吗？对吗？','question_check'],['08:00喝奶180ml。12:00小米粥，80g。坐上餐椅。','scene_check']];
+  for(const [body,error,amountDiff] of cases){
     assert.equal(draftCheckError({title:'一天',body},buildAiDiaryPayload(facts).lines),error);
     const response=await handler(request(),env,{fetcher:async()=>reply(body)});
-    assert.equal(response.status,422);assert.deepEqual(await response.json(),{error,review:{title:'小小日子',body}});
+    assert.equal(response.status,422);assert.deepEqual(await response.json(),{error,review:{title:'小小日子',body},...(amountDiff?{amountDiff}:{})});
   }
   for(const [status,error,pattern] of [[422,'incomplete',/模型输出未完成/],[422,'amount_check',/数量与时间线不符/],[422,'time_check',/时间与时间线不符/],[403,'access',/访问码不正确/],[403,'free_tier_or_access',/Qwen 免费额度/],[422,'__proto__',/草稿未通过检查/]]){
     await assert.rejects(()=>generateAiDiary(facts,{style:'parent',config,confirm:()=>true,fetcher:async()=>Response.json({error},{status})}),pattern);
@@ -319,4 +320,175 @@ test('legacy clients never request a local-name marker and protocol rejects actu
  assert.equal((await handler(request(config.token,origin,{...buildAiDiaryPayload(facts),localNamePlaceholder:'绝密姓名'}),env,{fetcher})).status,400);
  assert.equal((await handler(request(config.token,origin,{...buildAiDiaryPayload(facts),babyName:'绝密姓名'}),env,{fetcher})).status,400);
  assert.equal(calls,2);
+});
+
+test('draftCheckError validates per-event amounts, counts, units and durations without mis-splitting',()=>{
+  const twoMilks=['08:00 喝奶 180ml','20:00 喝奶 220ml'];
+  assert.equal(draftCheckError({title:'奶量',body:'早上8点喝奶180ml，晚上8点喝奶220ml。'},twoMilks),null);
+  assert.equal(draftCheckError({title:'奶量',body:'早上8点喝奶220ml，晚上8点喝奶180ml。'},twoMilks),'amount_check');
+  assert.equal(draftCheckError({title:'奶量',body:'早上8点喝奶180ml和220ml，晚上8点又喝了奶。'},twoMilks),'amount_check');
+  assert.equal(draftCheckError({title:'奶量',body:'早上8点喝奶180g，晚上8点喝奶220ml。'},twoMilks),'amount_check');
+
+  const sameMilks=['08:00 喝奶 180ml','20:00 喝奶 180ml'];
+  assert.equal(draftCheckError({title:'奶量',body:'08:00喝奶180ml，20:00喝奶180ml。'},sameMilks),null);
+  assert.equal(draftCheckError({title:'奶量',body:'08:00喝奶180ml，20:00又喝了奶。'},sameMilks),'amount_check');
+  assert.equal(draftCheckError({title:'奶量',body:'08:00喝奶180ml和180ml，20:00喝奶180ml。'},sameMilks),'amount_check');
+
+  const nap=['13:30 开始小睡','15:00 小睡结束，时长1小时30分钟'];
+  for(const dur of ['1小时30分钟','一个半小时','1个半小时','一小时半','90分钟','1.5小时']){
+    assert.equal(draftCheckError({title:'小睡',body:`下午1点30分开始小睡，下午3点醒来，睡了${dur}。`},nap),null,dur);
+  }
+  assert.equal(draftCheckError({title:'小睡',body:'下午1点30分开始小睡，下午3点醒来，睡了1小时20分钟。'},nap),'amount_check');
+  assert.equal(draftCheckError({title:'小睡',body:'下午1点30分开始小睡，下午3点醒来，睡了半小时。'},['13:30 开始小睡','14:00 小睡结束，时长30分钟']),'time_check');
+  assert.equal(draftCheckError({title:'小睡',body:'下午1点30分开始小睡，下午2点醒来，睡了半小时。'},['13:30 开始小睡','14:00 小睡结束，时长30分钟']),null);
+  assert.equal(draftCheckError({title:'小睡',body:'下午1点30分开始小睡，下午2点醒来，睡了半个小时。'},['13:30 开始小睡','14:00 小睡结束，时长30分钟']),null);
+  assert.equal(draftCheckError({title:'小睡',body:'下午1点30分睡了1小时，下午2点30分醒来。'},['13:30 开始小睡','14:30 小睡结束，时长60分钟']),'amount_check');
+  assert.equal(draftCheckError({title:'小睡',body:'08:00喝奶180ml，09:00睡了1小时10点醒来。'},['08:00 喝奶 180ml','09:00 睡了1小时','10:00 醒来']),null);
+
+  const sameTime=['08:00 喝奶 180ml','08:00 实际餐食：鸡蛋羹，记录份量50g','12:00 喝奶 200ml'];
+  assert.equal(draftCheckError({title:'同刻',body:'早上8点喝奶180毫升，吃了五十克鸡蛋羹。中午12点喝奶200ml。'},sameTime),null);
+  assert.equal(draftCheckError({title:'同刻',body:'早上8点喝奶180毫升。中午12点喝奶200ml，吃了50g鸡蛋羹。'},sameTime),'amount_check');
+
+  const withCompare=['08:00 喝奶 180ml','最近一周首笔奶量中间水平 160ml，今天多了 20ml'];
+  assert.equal(draftCheckError({title:'对比',body:'早上8点喝了180ml奶，平时第一顿奶通常是160ml，今天多了20ml。'},withCompare),null);
+  assert.equal(draftCheckError({title:'对比',body:'早上8点喝了180ml奶，平时第一顿奶通常是160ml，今天多了30ml。'},withCompare),'amount_check');
+});
+
+test('amount_check flows from real handler through client to session with structured diff and original preservation',async()=>{
+  const swapFacts={date,babyId:'secret-id',babyName:'小团子',birthday:'2025-01-01',entries:[
+    entry('milk','dailyRecords:1',8,'喝奶 180 ml'),
+    entry('milk','dailyRecords:2',20,'喝奶 220 ml')
+  ]};
+  const wrongBody='早上8点喝奶220ml，晚上8点喝奶180ml。';
+  const r=new MemoryRepository({babies:[{id:'secret-id',name:'小团子'}]});
+  const session=createDiarySession({
+    repository:r,now:()=>new Date(2026,11,24,23),confirm:()=>true,build:async()=>swapFacts,
+    generateAI:async(f,opts)=>generateAiDiary(f,{...opts,config,confirm:()=>true,fetcher:async(url,init)=>{
+      const req=new Request(url,{method:init.method,headers:{...init.headers,Origin:origin,'CF-Connecting-IP':'192.0.2.3'},body:init.body});
+      return handler(req,env,{fetcher:async()=>reply(wrongBody)});
+    }})
+  });
+  await session.setBaby('secret-id','小团子');
+  session.edit('title','已存标题');session.edit('body','已存正文');await session.save();
+  assert.equal(await session.generateDraft('ai'),false);
+  const st=session.state();
+  assert.equal(st.title,'已存标题');assert.equal(st.body,'已存正文');assert.equal(st.dirty,false);
+  assert.match(st.error,/数量与时间线不符/);
+  assert.match(st.error,/08:00.*180ml.*220ml/);
+  assert.match(st.error,/20:00.*220ml.*180ml/);
+  assert.deepEqual(st.review,{title:'小团子 · 小小日子',body:wrongBody});
+
+  // Strict client validation ignores untrusted amountDiff payloads and preserves legacy compatibility.
+  await assert.rejects(()=>generateAiDiary(swapFacts,{style:'parent',config,confirm:()=>true,fetcher:async()=>Response.json({error:'amount_check',amountDiff:[{time:'<script>',expected:['180ml'],actual:['220ml']}],review:{title:'旧',body:wrongBody}},{status:422})}),e=>{
+    assert.equal(e.message,'AI 数量与时间线不符，原稿保留。');
+    assert.equal(e.review.body,wrongBody);
+    return true;
+  });
+});
+
+test('draftCheckError enforces ordered per-event amounts, blocks repeated-time stealing, and rejects invalid/rounded/portion mismatches',()=>{
+  // 1. Same-timestamp ordered comparison (merged and split) and comparison-line order.
+  const sameTimeDrink=['08:00 奶180ml','08:00 水20ml'];
+  assert.equal(draftCheckError({title:'同刻',body:'08:00奶180ml、水20ml。'},sameTimeDrink),null);
+  assert.equal(draftCheckError({title:'同刻',body:'08:00奶20ml、水180ml。'},sameTimeDrink),'amount_check');
+  assert.equal(draftCheckError({title:'同刻',body:'08:00喝奶180ml，08:00喝水20ml。'},sameTimeDrink),null);
+  assert.equal(draftCheckError({title:'同刻',body:'08:00喝奶20ml，08:00喝水180ml。'},sameTimeDrink),'amount_check');
+  assert.equal(draftCheckError({title:'同刻',body:'08:00喝奶180ml和水20ml，08:00又记了一次。'},sameTimeDrink),'amount_check');
+
+  const inlineCompare=['08:00 喝奶180ml；昨天的首笔奶量是220毫升。今天这一笔少了40毫升。'];
+  assert.equal(draftCheckError({title:'对比',body:'08:00喝奶180ml，昨天220ml，今天少了40ml。'},inlineCompare),null);
+  assert.equal(draftCheckError({title:'对比',body:'08:00喝奶220ml，昨天180ml，今天少了40ml。'},inlineCompare),'amount_check');
+
+  const untimedCompare=['08:00 喝奶 180ml','最近一周首笔奶量中间水平 160ml，今天多了 20ml'];
+  assert.equal(draftCheckError({title:'对比',body:'早上8点喝了160ml奶，平时第一顿奶通常是180ml，今天多了20ml。'},untimedCompare),'amount_check');
+
+  // 2. Repeated timestamp cannot steal amounts across events; prior-evening reference clock remains valid.
+  const twoMilks=['08:00 奶180ml','20:00 奶220ml'];
+  assert.equal(draftCheckError({title:'重刻',body:'08:00奶180ml，20:00又喝奶，08:00喝了220ml。'},twoMilks),'amount_check');
+  assert.equal(draftCheckError({title:'跨夜',body:'早上9点27分结束这一觉，从昨晚10点25分开始睡了11小时2分钟。上午9点43分喝奶220ml。'},['09:27 夜间睡眠结束，时长11小时2分钟；昨天22:25开始','09:43 喝奶 220ml']),null);
+
+  // 3. Reject negative numbers, forbid approximate rounding, validate 份/碗/勺/升 without matching everyday words.
+  assert.equal(draftCheckError({title:'负数',body:'08:00喝奶-180ml。'},['08:00 喝奶 180ml']),'amount_check');
+  assert.equal(draftCheckError({title:'精度',body:'13:30开始小睡，15:00小睡结束，睡了90.0001分钟。'},['13:30 开始小睡','15:00 小睡结束，时长1小时30分钟']),'amount_check');
+  assert.equal(draftCheckError({title:'升',body:'08:00喝奶180ml，又喝了1升。'},['08:00 喝奶 180ml']),'amount_check');
+  assert.equal(draftCheckError({title:'升',body:'08:00喝奶1升。'},['08:00 喝奶 1000ml']),null);
+
+  assert.equal(draftCheckError({title:'碗',body:'08:00吃了两碗小米粥。'},['08:00 实际餐食：小米粥，记录份量2碗']),null);
+  assert.equal(draftCheckError({title:'碗',body:'08:00吃了3碗小米粥。'},['08:00 实际餐食：小米粥，记录份量2碗']),'amount_check');
+  assert.equal(draftCheckError({title:'半碗',body:'08:00吃了半碗小米粥。'},['08:00 实际餐食：小米粥，记录份量0.5碗']),null);
+  assert.equal(draftCheckError({title:'半碗',body:'08:00吃了1碗小米粥。'},['08:00 实际餐食：小米粥，记录份量0.5碗']),'amount_check');
+  assert.equal(draftCheckError({title:'勺',body:'08:00吃了两勺果泥。'},['08:00 实际餐食：果泥，记录份量2勺']),null);
+  assert.equal(draftCheckError({title:'勺',body:'08:00吃了一勺半果泥。'},['08:00 实际餐食：果泥，记录份量1.5勺']),null);
+  assert.equal(draftCheckError({title:'勺',body:'08:00吃了3勺果泥。'},['08:00 实际餐食：果泥，记录份量2勺']),'amount_check');
+  assert.equal(draftCheckError({title:'份',body:'08:00吃了1份面条。'},['08:00 实际餐食：面条，记录份量1份']),null);
+  assert.equal(draftCheckError({title:'份',body:'08:00吃了2份面条。'},['08:00 实际餐食：面条，记录份量1份']),'amount_check');
+  assert.equal(draftCheckError({title:'日常词',body:'12月份气温上升，08:00喝奶180ml。'},['08:00 喝奶 180ml']),null);
+});
+
+test('portion amount_check displays units and preserves both unsaved manual edits and saved diary with review visible',async()=>{
+  const bowlFacts={date,babyId:'secret-id',babyName:'小团子',birthday:'2025-01-01',entries:[
+    entry('meal','weeklyMenus:2',8,'实际餐食记录：小米粥',{detail:'记录份量：2碗'})
+  ]};
+  const wrongBody='08:00吃了3碗小米粥。';
+  const r=new MemoryRepository({babies:[{id:'secret-id',name:'小团子'}]});
+  const session=createDiarySession({
+    repository:r,now:()=>new Date(2026,11,24,23),confirm:()=>true,build:async()=>bowlFacts,
+    generateAI:async(f,opts)=>generateAiDiary(f,{...opts,config,confirm:()=>true,fetcher:async(url,init)=>{
+      const req=new Request(url,{method:init.method,headers:{...init.headers,Origin:origin,'CF-Connecting-IP':'192.0.2.3'},body:init.body});
+      return handler(req,env,{fetcher:async()=>reply(wrongBody)});
+    }})
+  });
+  await session.setBaby('secret-id','小团子');
+  session.edit('title','已存标题');session.edit('body','已存正文');await session.save();
+  session.edit('title','未保存手工标题');session.edit('body','未保存手工正文');
+  assert.equal(await session.generateDraft('ai'),false);
+  const st=session.state();
+  assert.equal(st.title,'未保存手工标题');
+  assert.equal(st.body,'未保存手工正文');
+  assert.equal(st.dirty,true);
+  assert.match(st.error,/08:00.*2碗.*3碗/);
+  assert.deepEqual(st.review,{title:'小团子 · 小小日子',body:wrongBody});
+  const saved=await getDiary(r,{babyId:'secret-id',date});
+  assert.equal(saved.title,'已存标题');
+  assert.equal(saved.body,'已存正文');
+});
+
+test('same-timestamp milk and water bind semantically with meaningful amountDiff and reject swaps, duplicates, omissions or ambiguity',async()=>{
+  const sameTimeDrink=['08:00 喝奶 180ml','08:00 喝水 20ml'];
+  assert.equal(draftCheckError({title:'同刻',body:'08:00喝奶180ml，喝水20ml。'},sameTimeDrink),null);
+  assert.equal(draftCheckError({title:'同刻',body:'08:00喝了180毫升奶，喝了20毫升水。'},sameTimeDrink),null);
+  assert.equal(draftCheckError({title:'同刻',body:'08:00喝了180毫升奶和20毫升水。'},sameTimeDrink),null);
+  assert.equal(draftCheckError({title:'同刻',body:'08:00喝了180毫升奶，08:00喝了20毫升水。'},sameTimeDrink),null);
+  assert.equal(draftCheckError({title:'同刻',body:'08:00喝水180ml，喝奶20ml。'},sameTimeDrink),'amount_check');
+  assert.equal(draftCheckError({title:'同刻',body:'08:00喝水180ml，08:00喝奶20ml。'},sameTimeDrink),'amount_check');
+  assert.equal(draftCheckError({title:'同刻',body:'08:00喝奶180ml。'},sameTimeDrink),'amount_check');
+  assert.equal(draftCheckError({title:'同刻',body:'08:00喝奶180ml，喝奶20ml。'},sameTimeDrink),'amount_check');
+  assert.equal(draftCheckError({title:'同刻',body:'08:00喝了180ml和20ml。'},sameTimeDrink),'amount_check');
+  assert.equal(draftCheckError({title:'同刻',body:'08:00喝奶又喝水180ml和20ml。'},sameTimeDrink),'amount_check');
+
+  for(const wrongBody of ['08:00喝水180ml，喝奶20ml。','08:00喝水180ml，08:00喝奶20ml。','08:00喝奶180ml，喝奶20ml。']){
+    const req=request(config.token,origin,{style:'parent',lines:sameTimeDrink});
+    const res=await handler(req,env,{fetcher:async()=>reply(wrongBody)});
+    assert.equal(res.status,422);
+    const data=await res.json();
+    assert.equal(data.error,'amount_check');
+    assert.ok(Array.isArray(data.amountDiff)&&data.amountDiff.length>0);
+    for(const diff of data.amountDiff){
+      assert.notDeepEqual(diff.expected,diff.actual);
+    }
+  }
+});
+
+test('exact decimal normalization rejects high-precision drift and handles exact liter-to-ml conversion',()=>{
+  const nap=['13:30 开始小睡','15:00 小睡结束，时长1小时30分钟'];
+  assert.equal(draftCheckError({title:'小睡',body:'13:30开始小睡，15:00小睡结束，睡了1.5小时。'},nap),null);
+  assert.equal(draftCheckError({title:'小睡',body:'13:30开始小睡，15:00小睡结束，睡了90分钟。'},nap),null);
+  assert.equal(draftCheckError({title:'小睡',body:'13:30开始小睡，15:00小睡结束，睡了1.5000000000001小时。'},nap),'amount_check');
+  assert.equal(draftCheckError({title:'小睡',body:'13:30开始小睡，15:00小睡结束，睡了1.50000000000000001小时。'},nap),'amount_check');
+  assert.equal(draftCheckError({title:'小睡',body:'13:30开始小睡，15:00小睡结束，睡了-1.5小时。'},nap),'amount_check');
+
+  const milk=['08:00 喝奶 290ml'];
+  assert.equal(draftCheckError({title:'奶量',body:'08:00喝奶0.29升。'},milk),null);
+  assert.equal(draftCheckError({title:'奶量',body:'08:00喝奶0.29000000000000001升。'},milk),'amount_check');
+  assert.equal(draftCheckError({title:'奶量',body:'08:00喝奶-0.29升。'},milk),'amount_check');
 });
