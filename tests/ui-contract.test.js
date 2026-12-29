@@ -40,14 +40,10 @@ function fakeDialogDocument(){
   return{document,wrap,trigger};
 }
 
-test('today view exposes current, next, sleep, quick actions and timeline regions', () => {
+test('today view exposes current, next and timeline without duplicate panels', () => {
   const html=todayView({baby:{name:'柚柚'},primary:null,next:null,sleepMinutes:0,timeline:[]});
-  for(const id of ['current-task-card','next-task-card','sleep-summary','quick-actions','today-timeline']) assert.match(html,new RegExp(`id="${id}"`));
-  assert.match(html,/data-quick="stool"[^>]*>[\s\S]*?记录便便/);
-  assert.match(html,/data-quick="urine"[^>]*>[\s\S]*?记录尿尿/);
-  assert.match(html,/data-quick="water"/);
-  assert.equal((html.match(/data-quick="stool"/g)||[]).length,1);
-  assert.equal((html.match(/data-quick="urine"/g)||[]).length,1);
+  for(const id of ['current-task-card','next-task-card','today-timeline']) assert.match(html,new RegExp(`id="${id}"`));
+  assert.doesNotMatch(html,/今日记录|快捷记录|data-quick=|sleep-summary|quick-actions|store-digest/);
 });
 
 test('records view offers independent accessible one-tap stool and urine actions', () => {
@@ -68,11 +64,9 @@ test('records view clearly reports unavailable local record history',()=>{
   assert.doesNotMatch(html,/还没有记录/);
 });
 
-test('today sleep summary distinguishes unavailable storage from a real zero',()=>{
-  const unavailable=todayView({sleepMinutes:0,sleepUnavailable:true});
-  assert.match(unavailable,/今日睡眠[\s\S]*暂不可用/);
-  assert.doesNotMatch(unavailable,/今日睡眠[\s\S]*0\.0 小时/);
-  assert.match(todayView({sleepMinutes:0,sleepUnavailable:false}),/今日睡眠[\s\S]*0\.0 小时/);
+test('today view omits sleep summary regardless of storage availability',()=>{
+  assert.doesNotMatch(todayView({sleepMinutes:0,sleepUnavailable:true}),/今日睡眠|sleep-summary|暂不可用/);
+  assert.doesNotMatch(todayView({sleepMinutes:0,sleepUnavailable:false}),/今日睡眠|sleep-summary|0\.0 小时/);
 });
 
 test('quick count actions disable during writes and surface errors', async () => {

@@ -22,13 +22,13 @@ test('Today has native camera/album/quick note buttons, escaped scoped summaries
   assert.doesNotMatch(html,/私密观察 · 可用于日记/);
   assert.doesNotMatch(html,/健康观察/);
   assert.match(html,/私密小记 · 点击编辑查看/);
-  assert.match(html,/id="quick-actions"/);
+  assert.doesNotMatch(html,/id="quick-actions"/);
   assert.match(html,/id="today-timeline"/);
   assert.doesNotMatch(html,/class="page-title store-page-header"|照顾宝宝的日常|照顾眼下，收藏每一刻。/);
   assert.match(html,/class="page-stack store-page today-page">\s*<section id="moments-panel"/);
-  // Core entry stays above the current task and quick care actions even with years of notes.
+  // Core entry stays above the current task  even with years of notes.
   assert.ok(html.indexOf('id="moments-panel"')<html.indexOf('id="current-task-card"'));
-  assert.ok(html.indexOf('id="moment-records"')>html.indexOf('id="quick-actions"'));
+  assert.ok(html.indexOf('id="moment-records"')>html.indexOf('id="next-task-card"'));
   assert.match(html,/href="#moment-records"/);
   assert.equal((html.match(/id="moments-panel"/g)||[]).length,1);
   assert.doesNotMatch(todayView({baby:{id:'b1',name:'宝宝'}}),/href="#moment-records"/);
