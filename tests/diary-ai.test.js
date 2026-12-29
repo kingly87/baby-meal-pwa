@@ -45,6 +45,18 @@ test('narrative-v1 worker returns only validated prose fragments', async () => {
   });
   assert.equal(bad.status, 422);
 });
+test('narrative-v1 safely falls back when the model title is generic', async () => {
+  const narrative = buildCuratedNarrativeRequest(facts, { style: 'parent' });
+  const response = await handler(request(config.token, origin, narrative.payload), env, {
+    fetcher: async () => Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
+      mainId: narrative.payload.mainCandidates[0].id, title: '宝宝的一天',
+      opening: '今天有一件小事，让人忍不住开心。', morning: '早上的日子慢慢展开。',
+      midday: '中午和下午照常过着。', evening: '到了晚上，这份开心还在。', ending: '晚安，小家伙。'
+    }) } }] })
+  });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).title, '');
+});
 test('AI confirmation cancelled means zero outbound traffic and no draft',async()=>{
   let calls=0;
   const x=await generateAiDiary(facts,{style:'parent',config,confirm:()=>false,fetcher:()=>{calls++}});

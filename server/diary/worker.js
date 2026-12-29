@@ -44,7 +44,7 @@ function validateNarrativeOutput(value,payload){
   const main=payload.mainCandidates.find(item=>item.id===value.mainId);
   if(!main)return false;
   const title=value.title.trim(),summary=main.summary;
-  if(title){const chars=[...summary].filter(char=>/[\u4e00-\u9fff]/u.test(char));if(!chars.some((char,index)=>index<chars.length-1&&title.includes(char+chars[index+1])))return false;}
+  if(title){const chars=[...summary].filter(char=>/[\u4e00-\u9fff]/u.test(char));if(!chars.some((char,index)=>index<chars.length-1&&title.includes(char+chars[index+1])))value.title='';}
   return ['title','opening','morning','midday','evening','ending'].every(key=>typeof value[key]==='string'&&value[key].length<=220
     &&!/[0-9０-９]/u.test(value[key])&&!/\d{1,2}:\d{2}|\d+\s*(?:ml|毫升|g|克|分钟|小时|kg|cm)/iu.test(value[key])
     &&!/(?:发烧|体温|吃药|医院|急诊|拉肚子|腹泻|呕吐|咳嗽|湿疹|过敏|地址|电话|身份证|密码)/u.test(value[key])

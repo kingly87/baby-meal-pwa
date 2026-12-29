@@ -656,7 +656,10 @@ export function buildCuratedNarrativeRequest(facts, { style = 'parent' } = {}) {
       midday: selection.midday, evening: selection.evening, ending: selection.ending });
     if (!narrative) throw new Error('AI 叙事含有未授权事实或格式异常，原稿保留。');
     const summary = mainCandidates.find(item => item.id === selection.mainId)?.summary || '';
-    if (!hasTitleAnchor(narrative.title, summary)) throw new Error('AI 标题未关联已确认主线，原稿保留。');
+    // A generic model title is safe to discard because the local title is
+    // derived from the verified main event. Do not reject the whole draft for
+    // this recoverable presentation issue.
+    if (!hasTitleAnchor(narrative.title, summary)) narrative.title = '';
     return generateCuratedDiaryDraft(facts, {
       style, mainId: mainKeyByOpaque.get(selection.mainId), reflectionId: null,
       narrative, mode: 'ai'
