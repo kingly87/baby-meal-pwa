@@ -68,6 +68,16 @@ function narrativeIssue(value,payload){
   }
   return null;
 }
+function sanitizeNarrative(value,payload){
+  const droppable=new Set(['title','opening','morning','midday','evening','ending']);
+  const safe={...value};
+  let issue=narrativeIssue(safe,payload);
+  while(issue&&droppable.has(issue.field)){
+    safe[issue.field]='';
+    issue=narrativeIssue(safe,payload);
+  }
+  return issue?null:safe;
+}
 function validateSelection(value,payload){
   if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).sort().join(',')!=='mainId,reflectionId')return false;
   const mainIds=new Set(payload.mainCandidates.map(c=>c.id));
@@ -539,9 +549,9 @@ export async function handler(request,env,{fetcher=fetch}={}){
       if(typeof answer?.message?.content!=='string'||!answer.message.content.trim())return json(422,{error:'empty_output'},cors);
       if(answer.message.content.length>2000)return json(422,{error:'long_output'},cors);
       let narrative;try{narrative=JSON.parse(answer.message.content)}catch{return json(422,{error:'format_check'},cors)}
-      const checkDetail=narrativeIssue(narrative,payload);
-      if(checkDetail)return json(422,{error:'narrative_check',checkDetail},cors);
-      return json(200,{protocol:'narrative-v1',...narrative},cors);
+      const safeNarrative=sanitizeNarrative(narrative,payload);
+      if(!safeNarrative)return json(422,{error:'narrative_check',checkDetail:narrativeIssue(narrative,payload)},cors);
+      return json(200,{protocol:'narrative-v1',...safeNarrative},cors);
     }catch{return json(502,{error:'provider_unavailable'},cors)}
   }
   if(payload.protocol==='select-v1'){

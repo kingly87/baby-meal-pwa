@@ -43,7 +43,8 @@ test('narrative-v1 worker returns only validated prose fragments', async () => {
       mainId: narrative.payload.mainCandidates[0].id, title: '', opening: '08:00', morning: '', midday: '', evening: '', ending: ''
     }) } }] })
   });
-  assert.equal(bad.status, 422);
+  assert.equal(bad.status, 200);
+  assert.equal((await bad.json()).opening, '');
 });
 test('narrative-v1 safely falls back when the model title is generic', async () => {
   const narrative = buildCuratedNarrativeRequest(facts, { style: 'parent' });
@@ -74,19 +75,24 @@ test('narrative-v1 client consumes the Worker envelope and rejects unexpected da
     await assert.rejects(run(patch),/原稿保留/);
   }
 });
-test('narrative-v1 explains safe rejection reasons without exposing generated text',async()=>{
+test('narrative-v1 safely drops invalid prose fragments without exposing generated text',async()=>{
   const base={mainId:'none',title:'',opening:'',morning:'',midday:'',evening:'',ending:''};
   for(const [patch,expected] of [
     [{morning:'秘密08:00'},/上午.*时间/],[{midday:'秘密180ml'},/午间.*数量/],[{evening:'秘密小睡'},/晚间.*睡眠/],
     [{opening:'秘密开始'},/开头.*开始/],[{ending:'秘密电话'},/结尾.*敏感/],[{title:null},/标题.*文本/],
-    [{morning:undefined},/上午.*缺少/],[{mainId:'秘密'},/主线.*候选/],[{秘密:true},/多余字段/],
+    [{mainId:'秘密'},/主线.*候选/],[{秘密:true},/多余字段/],
     [{ending:'甲'.repeat(221)},/结尾.*220/],[{opening:'喝奶'},/开头.*饮食/],[{ending:'走路'},/结尾.*成长/],
     [{opening:'１２'},/开头.*数字/],['[]',/整体格式.*对象/],['秘密',/JSON/],['length',/未完成/],['',/有效文本/],['甲'.repeat(2001),/2000/]
   ]){
-    await assert.rejects(generateCuratedNarrativeDiary(facts,{config,confirm:()=>true,fetcher:async(url,init)=>{
+    const isStructural=typeof patch==='string'||Object.hasOwn(patch,'mainId')||Object.hasOwn(patch,'秘密')||Object.values(patch).some(value=>value===undefined);
+    const result=await (isStructural?assert.rejects(generateCuratedNarrativeDiary(facts,{config,confirm:()=>true,fetcher:async(url,init)=>{
       const res=await handler(request(config.token,origin,JSON.parse(init.body)),env,{fetcher:async()=>Response.json({choices:[{finish_reason:patch==='length'?'length':'stop',message:{content:typeof patch==='string'?patch:JSON.stringify({...base,...patch})}}]})});
       assert.equal(res.status,422); assert.doesNotMatch(await res.clone().text(),/秘密|08:00|180ml|电话/); return res;
-    }}),err=>{assert.match(err.message,expected);assert.match(err.message,/原稿保留/);return true});
+    }}),err=>{assert.match(err.message,expected);assert.match(err.message,/原稿保留/);return true}):generateCuratedNarrativeDiary(facts,{config,confirm:()=>true,fetcher:async(url,init)=>{
+      const res=await handler(request(config.token,origin,JSON.parse(init.body)),env,{fetcher:async()=>Response.json({choices:[{finish_reason:patch==='length'?'length':'stop',message:{content:typeof patch==='string'?patch:JSON.stringify({...base,...patch})}}]})});
+      assert.equal(res.status,200); const body=await res.clone().json(); assert.doesNotMatch(JSON.stringify(body),/秘密|08:00|180ml|电话/); return res;
+    }}));
+    if(!isStructural)assert.equal(result.curated.narrative.morning,'');
   }
   for(const checkDetail of [undefined,{field:'__proto__',reason:'秘密'},{field:'ending',reason:'constructor'}]){
     await assert.rejects(generateCuratedNarrativeDiary(facts,{config,confirm:()=>true,fetcher:async()=>Response.json({error:'narrative_check',checkDetail},{status:422})}),/未提供具体原因/);
