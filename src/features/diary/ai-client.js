@@ -223,5 +223,8 @@ export async function generateCuratedNarrativeDiary(facts,{style='parent',confir
     if(response.status===422)throw new Error('AI 叙事未通过事实边界检查，原稿保留。');
     throw new Error('AI 服务暂时不可用，原稿保留。');
   }
-  try{return resolveNarrative(await response.json())}catch(error){throw error}
+  const envelope=await response.json().catch(()=>null);
+  if(envelope?.protocol!==payload.protocol)throw new Error('AI 叙事协议不匹配，原稿保留。');
+  const {protocol,...selection}=envelope;
+  return resolveNarrative(selection);
 }

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {buildAiDiaryPayload} from '../src/features/diary/writer.js';
 import {buildCuratedNarrativeRequest} from '../src/features/diary/curated.js';
-import {generateAiDiary,validateAiConfig,readAiConfig,saveAiConfig,AI_CONFIG_KEY} from '../src/features/diary/ai-client.js';
+import {generateAiDiary,generateCuratedNarrativeDiary,validateAiConfig,readAiConfig,saveAiConfig,AI_CONFIG_KEY} from '../src/features/diary/ai-client.js';
 import {createDiarySession} from '../src/ui/diary.js';
 import {getDiary} from '../src/features/diary/repository.js';
 import {handler,DiaryQuota,validateDraft,draftCheckError,MODEL} from '../server/diary/worker.js';
@@ -56,6 +56,23 @@ test('narrative-v1 safely falls back when the model title is generic', async () 
   });
   assert.equal(response.status, 200);
   assert.equal((await response.json()).title, '');
+});
+test('narrative-v1 client consumes the Worker envelope and rejects unexpected data',async()=>{
+  const model={mainId:'none',title:'宝宝的一天',opening:'',morning:'',midday:'',evening:'',ending:'晚安，小家伙。'};
+  const run=patch=>generateCuratedNarrativeDiary(facts,{config,confirm:()=>true,fetcher:async(url,init)=>{
+    const res=await handler(request(config.token,origin,JSON.parse(init.body)),env,{
+      fetcher:async()=>Response.json({choices:[{finish_reason:'stop',message:{content:JSON.stringify(model)}}]})
+    });
+    assert.equal(res.status,200);
+    return patch ? Response.json({...await res.json(),...patch}) : res;
+  }});
+  const draft=await run();
+  assert.ok(draft.title && draft.title!==model.title);
+  assert.equal(draft.curated.narrative.title,'');
+  assert.match(draft.body,/晚安，小家伙/);
+  for(const patch of [{protocol:'select-v1'},{protocol:undefined},{extra:true},{mainId:'bogus'},{ending:'08:00'}]){
+    await assert.rejects(run(patch),/原稿保留/);
+  }
 });
 test('AI confirmation cancelled means zero outbound traffic and no draft',async()=>{
   let calls=0;
