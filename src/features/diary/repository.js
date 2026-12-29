@@ -32,7 +32,7 @@ const STORY_KINDS = new Set(['milk', 'water', 'meal', 'growth', 'tooth', 'new-fo
 const ENTRY_KEYS = new Set(['kind', 'id', 'occurredAt', 'label', 'detail', 'private']);
 const FACT_KEYS = new Set(['babyId', 'date', 'babyName', 'entries', 'storyContext']);
 const RECORD_KEYS = new Set(['id', 'babyId', 'date', 'title', 'body', 'style', 'facts', 'curated', 'createdAt', 'updatedAt']);
-const CURATED_KEYS = new Set(['version', 'mode', 'mainId', 'reflectionId', 'lockedBody', 'reflection']);
+const CURATED_KEYS = new Set(['version', 'mode', 'mainId', 'reflectionId', 'narrative', 'lockedBody', 'reflection']);
 const CONTEXT_KEYS = new Set(['version', 'events', 'comparisons']);
 const COMPARISON_KEYS = new Set(['kind', 'current', 'reference', 'unit', 'referenceDate', 'sampleCount']);
 const COMPARISON_UNITS = new Map([['nightSleep', 'min'], ['firstMilk', 'ml'], ['firstMilkRecent', 'ml']]);
@@ -124,6 +124,10 @@ function isCuratedMeta(value, body) {
   if (value.reflectionId !== null && (!isText(value.reflectionId) || value.reflectionId.length > 80)) return false;
   if (!isText(value.lockedBody) || value.lockedBody.length > 3000) return false;
   if (typeof value.reflection !== 'string' || value.reflection.length > 300) return false;
+  if (value.narrative !== undefined && (!value.narrative || typeof value.narrative !== 'object' || Array.isArray(value.narrative)
+    || Object.keys(value.narrative).some(key => !['title', 'opening', 'morning', 'midday', 'evening', 'ending'].includes(key))
+    || Object.keys(value.narrative).length !== 6
+    || Object.values(value.narrative).some(text => typeof text !== 'string' || text.length > 220))) return false;
   return body === combineCuratedBody(value.lockedBody, value.reflection);
 }
 
@@ -133,6 +137,7 @@ function copyCurated(value) {
     mode: value.mode,
     mainId: value.mainId,
     reflectionId: value.reflectionId,
+    ...(value.narrative ? { narrative: structuredClone(value.narrative) } : {}),
     lockedBody: value.lockedBody,
     reflection: typeof value.reflection === 'string' ? value.reflection.trim() : ''
   };

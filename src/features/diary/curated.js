@@ -387,13 +387,13 @@ function composePeriodSentence(bucket, items, verifiedComparisons, style, name, 
   return clauses.join('；') + '。';
 }
 
-function composeLockedBody(events, verifiedComparisons, hasConflictingSleep, mainCandidate, style, name) {
+function composeLockedBody(events, verifiedComparisons, hasConflictingSleep, mainCandidate, style, name, narrative = null) {
   const consumed = new Set(mainCandidate ? [mainCandidate.key] : []);
   const endedSleepIds = new Set(events.filter(e => e.kind === 'sleepEnd' && e.id).map(e => e.id));
   const paragraphs = [];
 
   const opening = openingFor(mainCandidate, style, name);
-  if (opening) paragraphs.push(opening);
+  if (opening) paragraphs.push(narrative?.opening ? `${narrative.opening}\n\n${opening}` : opening);
 
   const buckets = { morning: [], midday: [], evening: [] };
   const untimed = [];
@@ -414,7 +414,10 @@ function composeLockedBody(events, verifiedComparisons, hasConflictingSleep, mai
     const line = composePeriodSentence(key, buckets[key], verifiedComparisons, style, name, endedSleepIds);
     if (line) periodLines.push(line);
   }
-  if (periodLines.length) paragraphs.push(periodLines.join('\n'));
+  if (periodLines.length) {
+    const bridge = ['morning', 'midday', 'evening'].map(key => narrative?.[key] ? narrative[key] : '').filter(Boolean);
+    paragraphs.push(bridge.length ? periodLines.map((line, index) => bridge[index] ? `${bridge[index]}\n${line}` : line).join('\n\n') : periodLines.join('\n'));
+  }
 
   const extraClauses = [];
   for (const event of untimed) {
@@ -441,7 +444,49 @@ function composeLockedBody(events, verifiedComparisons, hasConflictingSleep, mai
   if (!paragraphs.length && events.length) {
     paragraphs.push('今天的详细记录已整理在下方「今天的小记录」里。');
   }
+  if (narrative?.ending) paragraphs.push(narrative.ending);
   return paragraphs.join('\n\n');
+}
+
+const NARRATIVE_KEYS = new Set(['title', 'opening', 'morning', 'midday', 'evening', 'ending']);
+const NARRATIVE_FACT_CUE_RE = /会自己|独立|走路|翻身|会爬|第一次|喝奶|喝水|奶量|吃了|午餐|晚饭|早餐|睡眠|小睡|醒来|开始|结束|新牙|草莓|米饭|辅食/u;
+function isSafeNarrativeText(value) {
+  const text = clean(value);
+  return text.length <= 220 && (!text || !SENSITIVE_RE.test(text))
+    && !/[0-9０-９]/u.test(text) && !/\d{1,2}:\d{2}|\d+\s*(?:ml|毫升|g|克|分钟|小时|kg|cm)/iu.test(text)
+    && !/[\u0000-\u001f]/u.test(text);
+}
+function normalizeNarrative(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || Object.keys(value).some(key => !NARRATIVE_KEYS.has(key))) return null;
+  const narrative = {};
+  for (const key of NARRATIVE_KEYS) {
+    if (typeof value[key] !== 'string' || !isSafeNarrativeText(value[key])) return null;
+    if (key !== 'title' && NARRATIVE_FACT_CUE_RE.test(value[key])) return null;
+    narrative[key] = clean(value[key]);
+  }
+  return narrative;
+}
+function hasTitleAnchor(title, summary) {
+  const candidate = clean(title), source = clean(summary);
+  if (!candidate) return true;
+  const chars = [...source].filter(char => /[\u4e00-\u9fff]/u.test(char));
+  for (let index = 0; index < chars.length - 1; index++) {
+    if (candidate.includes(chars[index] + chars[index + 1])) return true;
+  }
+  return false;
+}
+
+function composeNarrativeBody(facts, { style = 'parent', mainId, reflectionId, narrative } = {}) {
+  const { events, hasConflictingSleep, verifiedComparisons, name } = extractDiaryEvidence(facts);
+  const candidates = collectMainCandidates(events);
+  const mainCandidate = mainId ? candidates.find(c => c.key === mainId) || null : candidates[0] || null;
+  const flags = buildContextFlags(events, verifiedComparisons, mainCandidate);
+  const allowed = eligibleReflections(flags);
+  const reflection = reflectionId ? allowed.find(item => item.id === reflectionId)?.texts[style] || '' : '';
+  const normalized = normalizeNarrative(narrative);
+  const lockedBody = composeLockedBody(events, verifiedComparisons, hasConflictingSleep, mainCandidate, style, name, normalized);
+  return { lockedBody, reflection };
 }
 
 export function combineCuratedBody(lockedBody, reflection = '') {
@@ -450,7 +495,7 @@ export function combineCuratedBody(lockedBody, reflection = '') {
   return extra ? `${locked}\n\n${extra}` : locked;
 }
 
-export function generateCuratedDiaryDraft(facts, { style = 'parent', mainId, reflectionId, mode = 'local' } = {}) {
+export function generateCuratedDiaryDraft(facts, { style = 'parent', mainId, reflectionId, mode = 'local', narrative } = {}) {
   if (!STYLES.has(style)) throw new RangeError('未知日记风格');
   const { events, hasConflictingSleep, verifiedComparisons, name } = extractDiaryEvidence(facts);
   if (!events.length && !hasConflictingSleep) {
@@ -479,9 +524,10 @@ export function generateCuratedDiaryDraft(facts, { style = 'parent', mainId, ref
     if (!reflectionObj) throw new Error('感想候选项无效');
   }
 
-  const title = titleFor(chosenMain, events, style, name);
-  const lockedBody = composeLockedBody(events, verifiedComparisons, hasConflictingSleep, chosenMain, style, name);
-  const reflection = reflectionObj ? reflectionObj.texts[style] : '';
+  const normalizedNarrative = normalizeNarrative(narrative);
+  const title = normalizedNarrative?.title || titleFor(chosenMain, events, style, name);
+  const lockedBody = composeLockedBody(events, verifiedComparisons, hasConflictingSleep, chosenMain, style, name, normalizedNarrative);
+  const reflection = normalizedNarrative ? '' : reflectionObj ? reflectionObj.texts[style] : '';
   const body = combineCuratedBody(lockedBody, reflection);
   return {
     title,
@@ -492,6 +538,7 @@ export function generateCuratedDiaryDraft(facts, { style = 'parent', mainId, ref
       mode: mode === 'ai' ? 'ai' : 'local',
       mainId: chosenMain ? chosenMain.key : null,
       reflectionId: reflectionObj ? reflectionObj.id : null,
+      ...(normalizedNarrative ? { narrative: normalizedNarrative } : {}),
       lockedBody,
       reflection
     }
@@ -503,11 +550,14 @@ export function verifyCuratedDraft(facts, { style, title, body, curated }) {
   if (!['local', 'ai'].includes(curated.mode)) return false;
   if (typeof curated.lockedBody !== 'string' || !curated.lockedBody.trim()) return false;
   if (typeof curated.reflection !== 'string' || curated.reflection.length > 300) return false;
+  const narrative = curated.narrative === undefined ? undefined : normalizeNarrative(curated.narrative);
+  if (curated.narrative !== undefined && !narrative) return false;
   try {
     const expected = generateCuratedDiaryDraft(facts, {
       style,
       mainId: curated.mainId,
       reflectionId: curated.reflectionId,
+      narrative,
       mode: curated.mode
     });
     if (!expected.curated) return false;
@@ -575,6 +625,44 @@ export function buildCuratedAiRequest(facts, { style = 'parent' } = {}) {
   }
 
   return { payload, resolveSelection };
+}
+
+export function buildCuratedNarrativeRequest(facts, { style = 'parent' } = {}) {
+  if (!STYLES.has(style)) throw new RangeError('未知日记风格');
+  const basePayload = buildAiDiaryPayload(facts, { style });
+  const { events } = extractDiaryEvidence(facts);
+  const rawMains = collectMainCandidates(events).slice(0, 9);
+  const mainKeyByOpaque = new Map();
+  const mainCandidates = rawMains.map((item, index) => {
+    const id = `m${index}`;
+    mainKeyByOpaque.set(id, item.key);
+    return { id, summary: item.summary.slice(0, 180) };
+  });
+  mainCandidates.push({ id: 'none', summary: '无特别主线，按日常自然简写' });
+  mainKeyByOpaque.set('none', null);
+  const payload = {
+    protocol: 'narrative-v1', style, facts: basePayload.lines, mainCandidates,
+    output: ['mainId', 'title', 'opening', 'morning', 'midday', 'evening', 'ending']
+  };
+  function resolveNarrative(selection) {
+    if (!selection || typeof selection !== 'object' || Array.isArray(selection)
+      || Object.keys(selection).sort().join(',') !== 'ending,evening,mainId,midday,morning,opening,title') {
+      throw new Error('AI 叙事返回格式异常，原稿保留。');
+    }
+    if (typeof selection.mainId !== 'string' || !mainKeyByOpaque.has(selection.mainId)) {
+      throw new Error('AI 未通过主线校验，原稿保留。');
+    }
+    const narrative = normalizeNarrative({ title: selection.title, opening: selection.opening, morning: selection.morning,
+      midday: selection.midday, evening: selection.evening, ending: selection.ending });
+    if (!narrative) throw new Error('AI 叙事含有未授权事实或格式异常，原稿保留。');
+    const summary = mainCandidates.find(item => item.id === selection.mainId)?.summary || '';
+    if (!hasTitleAnchor(narrative.title, summary)) throw new Error('AI 标题未关联已确认主线，原稿保留。');
+    return generateCuratedDiaryDraft(facts, {
+      style, mainId: mainKeyByOpaque.get(selection.mainId), reflectionId: null,
+      narrative, mode: 'ai'
+    });
+  }
+  return { payload, resolveNarrative };
 }
 
 export function buildDiaryRecordCard(facts) {

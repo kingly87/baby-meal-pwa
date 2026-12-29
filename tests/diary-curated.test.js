@@ -6,6 +6,7 @@ import {
   generateCuratedDiaryDraft,
   buildDiaryRecordCard,
   buildCuratedAiRequest,
+  buildCuratedNarrativeRequest,
   combineCuratedBody,
   isMilestoneMoment
 } from '../src/features/diary/curated.js';
@@ -373,4 +374,52 @@ test('AI constrained selection protocol selects vetted IDs only, never injects m
     }
   });
   assert.equal(legacyRes.style, 'parent');
+});
+
+test('narrative-v1 keeps facts local and only accepts safe prose fragments', async () => {
+  const repo = makeWalkingDayRepo();
+  const facts = await buildDiaryFacts(repo, { babyId: 'b1', date: day, now });
+  const request = buildCuratedNarrativeRequest(facts, { style: 'parent' });
+  assert.equal(request.payload.protocol, 'narrative-v1');
+  assert.deepEqual(request.payload.output, ['mainId', 'title', 'opening', 'morning', 'midday', 'evening', 'ending']);
+  const mainId = request.payload.mainCandidates[0].id;
+  const draft = request.resolveNarrative({
+    mainId,
+    title: '你会自己走路啦',
+    opening: '今天有一件小事，让人忍不住开心。',
+    morning: '早上的日子慢慢展开。',
+    midday: '中午和下午照常过着。',
+    evening: '到了晚上，这份开心还在。',
+    ending: '晚安，小家伙。'
+  });
+  assert.match(draft.curated.lockedBody, /会自己走路了，一个人能走几米远了/);
+  assert.match(draft.curated.lockedBody, /今天有一件小事/);
+  assert.doesNotMatch(draft.curated.lockedBody, /\d{1,2}:\d{2}|\d+\s*(?:ml|毫升|g|克|分钟|小时)/iu);
+  assert.throws(() => request.resolveNarrative({
+    mainId, opening: '今天是08:00。', morning: '', midday: '', evening: '', ending: ''
+  }));
+});
+
+test('narrative-v1 title survives save, reload, and backup round-trip', async () => {
+  const repo = makeWalkingDayRepo();
+  const facts = await buildDiaryFacts(repo, { babyId: 'b1', date: day, now });
+  const request = buildCuratedNarrativeRequest(facts, { style: 'parent' });
+  const draft = request.resolveNarrative({
+    mainId: request.payload.mainCandidates[0].id,
+    title: '你会自己走路啦',
+    opening: '今天有一件小事，让人忍不住开心。',
+    morning: '早上的日子慢慢展开。',
+    midday: '中午和下午照常过着。',
+    evening: '到了晚上，这份开心还在。',
+    ending: '晚安，小家伙。'
+  });
+  await saveDiary(repo, { babyId: 'b1', date: day, ...draft, facts });
+  const saved = await getDiary(repo, { babyId: 'b1', date: day });
+  assert.equal(saved.title, '你会自己走路啦');
+  assert.equal(saved.curated.narrative.title, '你会自己走路啦');
+  const restored = new MemoryRepository();
+  await restoreBackupIntoEmpty(restored, JSON.stringify(await createBackup(repo)));
+  const roundTrip = await getDiary(restored, { babyId: 'b1', date: day });
+  assert.equal(roundTrip.title, '你会自己走路啦');
+  assert.equal(roundTrip.curated.narrative.title, '你会自己走路啦');
 });

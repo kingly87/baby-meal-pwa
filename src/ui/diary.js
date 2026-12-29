@@ -1,7 +1,7 @@
 import{localDateKey}from'../core/dates.js';
 import{buildDiaryFacts}from'../features/diary/facts.js';
 import{generateCuratedDiaryDraft,buildDiaryRecordCard,combineCuratedBody}from'../features/diary/curated.js';
-import{generateCuratedAiDiary,readAiConfig,saveAiConfig}from'../features/diary/ai-client.js';
+import{generateCuratedNarrativeDiary,readAiConfig,saveAiConfig}from'../features/diary/ai-client.js';
 import{getDiary,listDiaries,saveDiary}from'../features/diary/repository.js';
 import{esc}from'./render.js';
 
@@ -14,7 +14,7 @@ const dateIsValid=value=>{
 const errorText=error=>error?.message||String(error);
 
 // Editor state survives unrelated app renders; asynchronous results are scoped to one baby and day.
-export function createDiarySession({repository,now=()=>new Date(),confirm=globalThis.confirm,notify=()=>{},read=getDiary,list=listDiaries,build=buildDiaryFacts,generate=generateCuratedDiaryDraft,generateAI=generateCuratedAiDiary,write=saveDiary,onChange=()=>{}}){
+export function createDiarySession({repository,now=()=>new Date(),confirm=globalThis.confirm,notify=()=>{},read=getDiary,list=listDiaries,build=buildDiaryFacts,generate=generateCuratedDiaryDraft,generateAI=generateCuratedNarrativeDiary,write=saveDiary,onChange=()=>{}}){
   let state={},epoch=0,paused=false;
   const blank=(babyId=null,date=localDateKey(now()),babyName="",birthday="")=>({babyId,babyName,birthday,date,editing:false,selectedStyle:'parent',style:'parent',title:'',body:'',facts:null,curated:null,review:null,saved:false,savedDates:[],dirty:false,busy:false,loaded:false,status:'',error:''});
   state=blank();
@@ -210,7 +210,7 @@ export function diaryView(state,{today=localDateKey()}={}){
     ${dataCard}`;
 }
 
-export function createDiaryPanel({repository,document=globalThis.document,now=()=>new Date(),notify=()=>{},confirm=globalThis.confirm,build=buildDiaryFacts,generate=generateCuratedDiaryDraft,generateAI=generateCuratedAiDiary}){
+export function createDiaryPanel({repository,document=globalThis.document,now=()=>new Date(),notify=()=>{},confirm=globalThis.confirm,build=buildDiaryFacts,generate=generateCuratedDiaryDraft,generateAI=generateCuratedNarrativeDiary}){
   let panel=null;
   const session=createDiarySession({repository,now,notify,confirm,build,generate,generateAI,onChange:draw});
   function draw(reason){

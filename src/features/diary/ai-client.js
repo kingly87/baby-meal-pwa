@@ -1,5 +1,5 @@
 import {buildAiDiaryPayload} from './writer.js';
-import {buildCuratedAiRequest} from './curated.js';
+import {buildCuratedAiRequest,buildCuratedNarrativeRequest} from './curated.js';
 export const AI_CONFIG_KEY='baby-diary-ai-device-v1';
 const sessionKey='baby-diary-ai-session-v1';
 const NAME_MARKER='【宝宝称呼】';
@@ -204,4 +204,24 @@ export async function generateCuratedAiDiary(facts,{style='parent',confirm=globa
   }
   const selection=await response.json();
   return resolveSelection(selection);
+}
+
+export async function generateCuratedNarrativeDiary(facts,{style='parent',confirm=globalThis.confirm,config=readAiConfig(),fetcher=globalThis.fetch}={}){
+  if(!config)throw new Error('请先在「文风与更多」配置 AI 日记服务地址和访问码。');
+  const {payload,resolveNarrative}=buildCuratedNarrativeRequest(facts,{style});
+  const normalized=validateAiConfig(config);
+  if(!confirm('是否将脱敏事实发送给日记服务及阿里云百炼 Qwen 生成自然叙事？精确时间、数量和事实句仍由本机锁定，AI 只生成连接句、开头和家长感想。不发送完整备份、照片、生日、宝宝ID或姓名字段。\n服务地址：'+normalized.endpoint+'\n\n'+payload.facts.join('\n')))return null;
+  let response;
+  try{response=await fetcher(normalized.endpoint,{method:'POST',redirect:'error',credentials:'omit',headers:{'Content-Type':'application/json','Authorization':'Bearer '+normalized.token},body:JSON.stringify(payload),signal:AbortSignal.timeout(45000)})}
+  catch{throw new Error('AI 服务暂时无法连接，草稿未变更。')}
+  let error;
+  if(!response.ok){try{error=(await response.json())?.error}catch{/* generic response */}
+    if(response.status===403&&error==='access')throw new Error('日记访问码不正确，请检查 AI 服务设置。');
+    if(response.status===403&&error==='origin')throw new Error('当前页面未获日记服务授权。');
+    if(response.status===403)throw new Error('AI 服务访问未授权，原稿保留。');
+    if(response.status===429)throw new Error('AI 模型服务暂时限流，请稍后再试；原稿保留。');
+    if(response.status===422)throw new Error('AI 叙事未通过事实边界检查，原稿保留。');
+    throw new Error('AI 服务暂时不可用，原稿保留。');
+  }
+  try{return resolveNarrative(await response.json())}catch(error){throw error}
 }

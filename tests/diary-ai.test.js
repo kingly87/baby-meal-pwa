@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {buildAiDiaryPayload} from '../src/features/diary/writer.js';
+import {buildCuratedNarrativeRequest} from '../src/features/diary/curated.js';
 import {generateAiDiary,validateAiConfig,readAiConfig,saveAiConfig,AI_CONFIG_KEY} from '../src/features/diary/ai-client.js';
 import {createDiarySession} from '../src/ui/diary.js';
 import {getDiary} from '../src/features/diary/repository.js';
@@ -23,6 +24,26 @@ test('AI payload strips identifiers, notes, private and health evidence',()=>{
   const x=buildAiDiaryPayload(facts,{style:'parent'});
   assert.deepEqual(x.lines,['08:00 喝奶 180ml','12:00 实际餐食：小米粥，记录份量80g']);
   assert.doesNotMatch(JSON.stringify(x),/绝密姓名|secret-id|秘密细节|家庭地址|99|体重|便便|2026-12-24|2025-01-01/);
+});
+
+test('narrative-v1 worker returns only validated prose fragments', async () => {
+  const narrative = buildCuratedNarrativeRequest(facts, { style: 'parent' });
+  const response = await handler(request(config.token, origin, narrative.payload), env, {
+    fetcher: async () => Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
+      mainId: narrative.payload.mainCandidates[0].id, title: '',
+      opening: '今天有一件小事，让人忍不住开心。',
+      morning: '早上的日子慢慢展开。', midday: '中午和下午照常过着。',
+      evening: '到了晚上，这份开心还在。', ending: '晚安，小家伙。'
+    }) } }] })
+  });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).protocol, 'narrative-v1');
+  const bad = await handler(request(config.token, origin, narrative.payload), env, {
+    fetcher: async () => Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
+      mainId: narrative.payload.mainCandidates[0].id, title: '', opening: '08:00', morning: '', midday: '', evening: '', ending: ''
+    }) } }] })
+  });
+  assert.equal(bad.status, 422);
 });
 test('AI confirmation cancelled means zero outbound traffic and no draft',async()=>{
   let calls=0;
