@@ -38,17 +38,35 @@ export function validatePayload(value){
   if(!(['lines,style','lines,localNamePlaceholder,style'].includes(keys))||(Object.hasOwn(value,'localNamePlaceholder')&&value.localNamePlaceholder!==true)||!Object.hasOwn(styles,value.style)||!Array.isArray(value.lines)||!value.lines.length||value.lines.length>60||value.lines.some(x=>typeof x!=='string'||!x.trim()||x.length>400)||value.lines.join('\n').length>5000)throw new Error('invalid');
   return {style:value.style,lines:value.lines,...(value.localNamePlaceholder===true?{localNamePlaceholder:true}:{})};
 }
-function validateNarrativeOutput(value,payload){
-  const keys=Object.keys(value||{}).sort().join(',');
-  if(!value||typeof value!=='object'||Array.isArray(value)||keys!=='ending,evening,mainId,midday,morning,opening,title')return false;
+function narrativeIssue(value,payload){
+  const fields=['mainId','title','opening','morning','midday','evening','ending'];
+  if(!value||typeof value!=='object'||Array.isArray(value))return {field:'output',reason:'object'};
+  for(const field of fields){
+    if(!Object.hasOwn(value,field))return {field,reason:'missing'};
+    if(typeof value[field]!=='string')return {field,reason:'type'};
+  }
+  if(Object.keys(value).length!==fields.length)return {field:'output',reason:'extra'};
   const main=payload.mainCandidates.find(item=>item.id===value.mainId);
-  if(!main)return false;
+  if(!main)return {field:'mainId',reason:'candidate'};
   const title=value.title.trim(),summary=main.summary;
   if(title){const chars=[...summary].filter(char=>/[\u4e00-\u9fff]/u.test(char));if(!chars.some((char,index)=>index<chars.length-1&&title.includes(char+chars[index+1])))value.title='';}
-  return ['title','opening','morning','midday','evening','ending'].every(key=>typeof value[key]==='string'&&value[key].length<=220
-    &&!/[0-9０-９]/u.test(value[key])&&!/\d{1,2}:\d{2}|\d+\s*(?:ml|毫升|g|克|分钟|小时|kg|cm)/iu.test(value[key])
-    &&!/(?:发烧|体温|吃药|医院|急诊|拉肚子|腹泻|呕吐|咳嗽|湿疹|过敏|地址|电话|身份证|密码)/u.test(value[key])
-    &&(key==='title'||!/(?:会自己|独立|走路|翻身|会爬|第一次|喝奶|喝水|奶量|吃了|午餐|晚饭|早餐|睡眠|小睡|醒来|开始|结束|新牙|草莓|米饭|辅食)/u.test(value[key])));
+  for(const field of fields.slice(1)){
+    const text=value[field];
+    if(text.length>220)return {field,reason:'length'};
+    if(/[0-9０-９]/u.test(text)){
+      const normalized=text.normalize('NFKC');
+      if(/\d{1,2}:\d{2}|\d+点/u.test(normalized))return {field,reason:'time'};
+      if(/\d\s*(?:ml|毫升|g|克|分钟|小时|kg|cm)/iu.test(normalized))return {field,reason:'amount'};
+      return {field,reason:'number'};
+    }
+    if(/发烧|体温|吃药|医院|急诊|拉肚子|腹泻|呕吐|咳嗽|湿疹|过敏|地址|电话|身份证|密码/u.test(text))return {field,reason:'sensitive'};
+    if(field==='title')continue;
+    if(/睡眠|小睡|醒来/u.test(text))return {field,reason:'sleep'};
+    if(/喝奶|喝水|奶量|吃了|午餐|晚饭|早餐|草莓|米饭|辅食/u.test(text))return {field,reason:'meal'};
+    if(/开始|结束/u.test(text))return {field,reason:'boundary'};
+    if(/会自己|独立|走路|翻身|会爬|第一次|新牙/u.test(text))return {field,reason:'growth'};
+  }
+  return null;
 }
 function validateSelection(value,payload){
   if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).sort().join(',')!=='mainId,reflectionId')return false;
@@ -517,9 +535,12 @@ export async function handler(request,env,{fetcher=fetch}={}){
       if(response.status===429)return json(429,{error:'provider_limit'},cors);
       if(!response.ok)return json(502,{error:'provider'},cors);
       const answer=(await response.json()).choices?.[0];
-      if(answer?.finish_reason==='length'||typeof answer?.message?.content!=='string'||answer.message.content.length>2000)return json(422,{error:'incomplete'},cors);
+      if(answer?.finish_reason==='length')return json(422,{error:'incomplete'},cors);
+      if(typeof answer?.message?.content!=='string'||!answer.message.content.trim())return json(422,{error:'empty_output'},cors);
+      if(answer.message.content.length>2000)return json(422,{error:'long_output'},cors);
       let narrative;try{narrative=JSON.parse(answer.message.content)}catch{return json(422,{error:'format_check'},cors)}
-      if(!validateNarrativeOutput(narrative,payload))return json(422,{error:'narrative_check'},cors);
+      const checkDetail=narrativeIssue(narrative,payload);
+      if(checkDetail)return json(422,{error:'narrative_check',checkDetail},cors);
       return json(200,{protocol:'narrative-v1',...narrative},cors);
     }catch{return json(502,{error:'provider_unavailable'},cors)}
   }

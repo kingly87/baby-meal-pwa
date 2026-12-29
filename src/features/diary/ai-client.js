@@ -214,17 +214,28 @@ export async function generateCuratedNarrativeDiary(facts,{style='parent',confir
   let response;
   try{response=await fetcher(normalized.endpoint,{method:'POST',redirect:'error',credentials:'omit',headers:{'Content-Type':'application/json','Authorization':'Bearer '+normalized.token},body:JSON.stringify(payload),signal:AbortSignal.timeout(45000)})}
   catch{throw new Error('AI 服务暂时无法连接，草稿未变更。')}
-  let error;
-  if(!response.ok){try{error=(await response.json())?.error}catch{/* generic response */}
+  let error,checkDetail;
+  if(!response.ok){try{const failure=await response.json();error=failure?.error;checkDetail=failure?.checkDetail}catch{/* generic response */}
     if(response.status===403&&error==='access')throw new Error('日记访问码不正确，请检查 AI 服务设置。');
     if(response.status===403&&error==='origin')throw new Error('当前页面未获日记服务授权。');
     if(response.status===403)throw new Error('AI 服务访问未授权，原稿保留。');
     if(response.status===429)throw new Error('AI 模型服务暂时限流，请稍后再试；原稿保留。');
-    if(response.status===422)throw new Error('AI 叙事未通过事实边界检查，原稿保留。');
+    if(response.status===422)throw new Error(narrativeFailure(error,checkDetail)+'。原稿保留。');
     throw new Error('AI 服务暂时不可用，原稿保留。');
   }
   const envelope=await response.json().catch(()=>null);
   if(envelope?.protocol!==payload.protocol)throw new Error('AI 叙事协议不匹配，原稿保留。');
   const {protocol,...selection}=envelope;
   return resolveNarrative(selection);
+}
+function narrativeFailure(error,detail){
+  if(error==='incomplete')return 'AI 输出未完成';
+  if(error==='empty_output')return 'AI 没有返回有效文本';
+  if(error==='long_output')return 'AI 返回内容超过 2000 字符';
+  if(error==='format_check')return 'AI 返回的内容无法解析为 JSON';
+  const fields={output:'整体格式',mainId:'主线',title:'标题',opening:'开头',morning:'上午连接句',midday:'午间连接句',evening:'晚间连接句',ending:'结尾'};
+  const reasons={object:'应返回一个 JSON 对象',missing:'缺少这个字段',extra:'包含多余字段',type:'应为文本',candidate:'未选用当天的候选主线',length:'超过 220 字符',time:'含具体时间',amount:'含具体数量',number:'含数字',sensitive:'触发敏感信息检查',sleep:'触发睡眠关键词检查',meal:'触发饮食关键词检查',growth:'触发成长动作或里程碑关键词检查',boundary:'出现了“开始”或“结束”'};
+  const {field,reason}=detail||{};
+  if(error!=='narrative_check'||typeof field!=='string'||typeof reason!=='string'||!Object.hasOwn(fields,field)||!Object.hasOwn(reasons,reason))return 'AI 叙事检查未通过，服务端未提供具体原因';
+  return 'AI 叙事检查未通过\n'+fields[field]+'：'+reasons[reason];
 }
