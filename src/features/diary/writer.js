@@ -226,7 +226,7 @@ function nightComparison(item) {
 }
 function milkComparison(item) {
   if (!item) return '';
-  const diff = item.current - item.reference;
+  const diff = item.delta;
   const recent = item.kind === 'firstMilkRecent';
   const rounded = value => {
     const n = Math.round(value * 10) / 10;
@@ -259,8 +259,13 @@ function rawComparisonsFor(events, comparisons, date, hasConflictingSleep, facts
           && event.amount === milk[index - 1].amount)) {
     const previous = chooseComparison(comparisons, 'firstMilk', 'ml', first.amount, date);
     const recent = chooseComparison(comparisons, 'firstMilkRecent', 'ml', first.amount, date);
-    // Prefer the broader recent median; fall back to yesterday.
-    if (recent || previous) result.set(first, recent || previous);
+    // Missing history permits a fallback. Ambiguous history cannot justify a comparison.
+    const selected = recent || previous;
+    const ambiguous = ['firstMilk', 'firstMilkRecent'].some(kind =>
+      comparisons.filter(item => item?.kind === kind).length > 1);
+    if (selected && !ambiguous) {
+      result.set(first, { ...selected, delta: selected.current - selected.reference });
+    }
   }
   return result;
 }

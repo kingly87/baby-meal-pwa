@@ -1,4 +1,5 @@
 import { extractDiaryEvidence, buildAiDiaryPayload } from './writer.js';
+import { acceptsAside, checkReflection, isPersonalNote, supportedTitle } from './prose-guard.js';
 
 const STYLES = new Set(['parent', 'baby', 'storybook']);
 const pad = n => String(n).padStart(2, '0');
@@ -79,7 +80,7 @@ function nightMagnitude(comp) {
 function milkMagnitude(comp) {
   if (!comp || comp.current === 0) return '';
   const refWord = comp.kind === 'firstMilkRecent' ? '平时' : '昨天';
-  const diff = comp.current - comp.reference;
+  const diff = comp.delta;
   const abs = Math.abs(diff);
   if (abs < 10) return `和${refWord}差不多`;
   if (abs < 35) return `比${refWord}${diff > 0 ? '多喝了一点' : '少喝了一点'}`;
@@ -132,9 +133,9 @@ const REFLECTION_POOL = [
     hint: '少睡对比的猜测问句',
     when: ctx => ctx.nightSleepDiff !== null && ctx.nightSleepDiff < -15,
     texts: {
-      parent: '今天比昨天少睡了一会儿，是不是心里惦记着早点看看新的一天呢？',
-      baby: '今天少睡了一会儿，我是不是想早点跟新的一天打招呼呢？',
-      storybook: '比昨天短了些的这一觉，说不定是急着掀开新一页的故事呢？'
+      parent: '比昨天短的这一觉，是不是一首小小的短诗呢？',
+      baby: '今天少睡了一会儿，这一觉是不是像首短诗呢？',
+      storybook: '比昨天短了些的这一觉，是不是像短短的一页故事呢？'
     }
   },
   {
@@ -142,9 +143,9 @@ const REFLECTION_POOL = [
     hint: '奶量偏少对比的温和猜测问句',
     when: ctx => ctx.firstMilkDiff !== null && ctx.firstMilkDiff < -10,
     texts: {
-      parent: '这顿奶少喝了一点，说不定只是今天想换换节奏慢慢来吧？',
-      baby: '这顿奶少喝了一点，说不定我今天只是想慢慢来吧？',
-      storybook: '少喝了这么一点，说不定只是今天的小节奏换了换呢？'
+      parent: '首顿奶少了些。以后翻到这一页，还会记得这样的小细节吗？',
+      baby: '我的首顿奶少了些。长大后再翻到这一页，我还会记得今天吗？',
+      storybook: '首顿奶少了些。以后翻开这一页，还会想起今天的小片段吗？'
     }
   },
   {
@@ -152,9 +153,9 @@ const REFLECTION_POOL = [
     hint: '奶量偏多对比的温和猜测问句',
     when: ctx => ctx.firstMilkDiff !== null && ctx.firstMilkDiff > 10,
     texts: {
-      parent: '这顿奶多喝了一点，是不是准备攒足力气迎接新的一天呢？',
-      baby: '这顿奶多喝了一点，我是不是在悄悄攒着长大的小能量呢？',
-      storybook: '多喝的这一口，说不定正悄悄变成成长的小能量呢？'
+      parent: '首顿奶多了些。以后翻到这一页，还会记得这样的小变化吗？',
+      baby: '我的首顿奶多了些。长大后再翻到这一页，我还会记得今天的小变化吗？',
+      storybook: '首顿奶多了些。以后翻开这一页，还会想起今天的小变化吗？'
     }
   },
   {
@@ -220,7 +221,7 @@ function buildContextFlags(events, verifiedComparisons, mainCandidate) {
   let firstMilkDiff = null;
   for (const comp of verifiedComparisons.values()) {
     if (comp.kind === 'nightSleep') nightSleepDiff = comp.current - comp.reference;
-    if (comp.kind === 'firstMilk' || comp.kind === 'firstMilkRecent') firstMilkDiff = comp.current - comp.reference;
+    if (comp.kind === 'firstMilk' || comp.kind === 'firstMilkRecent') firstMilkDiff = comp.current > 0 ? comp.delta : null;
   }
   return {
     hasEvents: events.length > 0,
@@ -310,7 +311,373 @@ function titleFor(mainCandidate, events, style, name) {
   }[style];
 }
 
-function composePeriodSentence(bucket, items, verifiedComparisons, style, name, endedSleepIds) {
+function timeWord(time) {
+  const h = time.getHours();
+  return h < 5 ? '凌晨' : h < 9 ? '早上' : h < 12 ? '上午' : h < 13 ? '中午' : h < 17 ? '下午' : h < 18 ? '傍晚' : '晚上';
+}
+
+function storyFocus(events, style, reflectionId, name) {
+  if (!Array.isArray(events) || events.length === 0) return null;
+  const RELATION_RE = /^把([一-龥]{1,8})(叠|放|摆|搭)在([一-龥]{1,8})(上|里|中|边)[。！]?$/;
+  const HYPOTHETICAL_RE = /(?:如果|假如|要是|假设|差点|想把|准备|打算|快要|好像|似乎|可能|也许|大概)/;
+  const COLOR_RE = /[红黄蓝绿白黑粉紫橙灰棕青金银彩]/;
+
+  let picked = null;
+  for (const e of events) {
+    if (!e || e.kind !== 'moment' || !e.time || e.private || e.planned) continue;
+    const raw = typeof e.note === 'string' ? e.note.trim() : '';
+    if (!raw || !isProseSafeText(raw)) continue;
+    if (NEGATION_RE.test(raw) || OTHER_SUBJECT_RE.test(raw) || HYPOTHETICAL_RE.test(raw)) continue;
+    const match = raw.match(RELATION_RE);
+    if (!match) continue;
+    const tw = timeWord(e.time);
+    if (!tw) continue;
+    picked = {
+      event: e,
+      a: match[1],
+      verb: match[2],
+      b: match[3],
+      loc: match[4],
+      action: raw.replace(/[。！]+$/, ''),
+      tw,
+    };
+    break;
+  }
+
+  if (!picked) return null;
+
+  const { event, a, verb, b, loc, action, tw } = picked;
+  const subject = name || '宝宝';
+  const hasColor = COLOR_RE.test(a) || COLOR_RE.test(b);
+
+  if (style === 'parent') {
+    if (reflectionId === 'sleep_more_zhougong') {
+      return {
+        event,
+        voice: 'parent_zhougong',
+        title: `${a}${verb}在${b}${loc}`,
+        paragraph: hasColor
+          ? `${tw}，你${action}。写到这里，我连颜色都舍不得省掉`
+          : `${tw}，你${action}。写到这里，我连细节都舍不得省掉`,
+      };
+    }
+    return {
+      event,
+      voice: 'parent_quiet',
+      title: `给${a}和${b}留一页`,
+      paragraph: `${tw}，你${action}。我喜欢这个画面，真想把它夹在这一页里`,
+    };
+  }
+
+  if (style === 'baby') {
+    return {
+      event,
+      voice: 'baby_milk',
+      title: `我的${a}和${b}`,
+      paragraph: hasColor
+        ? `${tw}，我${action}。真希望长大以后，我还能记得它们的颜色`
+        : `${tw}，我${action}。真希望长大以后，我还能记得这一刻`,
+    };
+  }
+
+  if (reflectionId === 'sleep_more_dream') {
+    return {
+      event,
+      voice: 'storybook_dream',
+      title: `${a}和${b}的故事`,
+      paragraph: `把书翻到${tw}这一页。${subject}${action}。要是给这页配幅画，就从这两样东西画起吧`,
+    };
+  }
+
+  return {
+    event,
+    voice: 'storybook_warm',
+    title: `${a}和${b}之间`,
+    paragraph: `${tw}的故事很短，短得一行就写得下。${subject}${action}`,
+  };
+}
+
+function selectStoryNote(narrative, events, main, focus, verifiedComparisons) {
+  if (!narrative || typeof narrative !== 'object') return;
+  const slots = ['morning', 'midday', 'evening'];
+  const timeOnlyRe = /^(到了?(清晨|早上|上午|中午|午后|下午|傍晚|晚上|夜里|白天)|清晨|早上|上午|中午|午后|下午|傍晚|晚上|夜里)[，。！？!?]*$/;
+  const bedtimeRe = /(晚安|好梦)/;
+  const zhougongRe = /周公/;
+  const isTimeOnly = (text) => typeof text === 'string' && timeOnlyRe.test(text.trim());
+  const slotOf = (event) => {
+    if (!event || !event.time || typeof event.time.getHours !== 'function') return '';
+    const hour = event.time.getHours();
+    return hour < 12 ? 'morning' : hour < 17 ? 'midday' : 'evening';
+  };
+  const clearNonTime = (slot) => {
+    if (narrative[slot] && !isTimeOnly(narrative[slot])) narrative[slot] = '';
+  };
+
+  if (main) {
+    for (const slot of slots) clearNonTime(slot);
+    return;
+  }
+
+  const list = Array.isArray(events) ? events : [];
+  const storyEvent = (focus && focus.event && focus.event.time)
+    ? focus.event
+    : list.find((event) => (
+      event
+      && event.kind === 'moment'
+      && event.time
+      && typeof event.note === 'string'
+      && isProseSafeText(event.note)
+      && !NEGATION_RE.test(event.note)
+      && !OTHER_SUBJECT_RE.test(event.note)
+    )) || null;
+
+  if (storyEvent) {
+    const targetSlot = slotOf(storyEvent);
+    narrative.opening = '';
+    narrative.ending = '';
+    for (const slot of slots) {
+      if (slot !== targetSlot) {
+        clearNonTime(slot);
+      } else if (slot !== 'evening' && typeof narrative[slot] === 'string' && bedtimeRe.test(narrative[slot])) {
+        narrative[slot] = '';
+      }
+    }
+    return;
+  }
+
+  const bySlot = new Set();
+  for (const [event, cmp] of verifiedComparisons.entries()) {
+    if (cmp.kind === 'nightSleep' && cmp.current > cmp.reference) bySlot.add(slotOf(event));
+  }
+  for (const slot of slots) {
+    const line = String(narrative[slot] || '').trim();
+    if (!line) continue;
+    if (bySlot.has(slot) && zhougongRe.test(line)) continue;
+    clearNonTime(slot);
+  }
+}
+
+function letterFocus(focus, narrative, r67 = false) {
+  if (!focus || !focus.event || typeof focus.event.note !== 'string') return focus;
+  const trimmed = focus.event.note.trim();
+  const match = trimmed.match(/^把([一-龥]{1,8})(叠|放|摆|搭)在([一-龥]{1,8})(上|里|中|边)[。！]?$/);
+  if (!match) return focus;
+  const [, itemA, , itemB, pos] = match;
+  const action = trimmed.replace(/[。！]+$/, '');
+  let index = 0;
+  if (r67) {
+    const clean = String((narrative && narrative.morning) || '')
+      .trim()
+      .replace(/[，。！？、；：,.!?;:\s]/g, '');
+    const openers = ['我想记住这一刻', '我真开心', '我心里暖暖的', '我有点舍不得', '我很期待'];
+    index = openers.findIndex((prefix) => clean.startsWith(prefix));
+    if (index < 0) index = clean.length % 5;
+  } else {
+    const hour = focus.event.time.getHours();
+    const slot = hour < 12 ? 'morning' : hour < 17 ? 'midday' : 'evening';
+    const note = String((narrative && narrative[slot]) || '').trim();
+    const rules = [
+      [/小题大做|偏心/, 1],
+      [/顺序|颜色|红一黄/, 0],
+      [/长大|未来/, 2],
+      [/书签|书页/, 3],
+      [/记住|留住/, 4]
+    ];
+    const hit = rules.find(([re]) => re.test(note));
+    index = hit ? hit[1] : (note ? note.replace(/[，。！？、；：,.!?;:\s]/g, '').length % 5 : 4);
+  }
+  const titles = [
+    `${itemA}和${itemB}`,
+    `${itemB}${pos}的${itemA}`,
+    `关于${itemA}与${itemB}`,
+    `${itemA}与${itemB}的小片刻`,
+    `留住${itemA}和${itemB}`,
+  ];
+  const when = timeWord(focus.event.time);
+  const paragraphs = r67 ? [
+    `${when}，你${action}`,
+    `到了${when}，你${action}`,
+    `${when}那会儿，你${action}`,
+    `就在${when}，你${action}`,
+    `${when}的时候，你${action}`,
+  ] : [
+    `${when}，你${action}`,
+    `这天${when}，你${action}`,
+    `${when}那会儿，你${action}`,
+    `就在${when}，你${action}`,
+    `${when}的时候，你${action}`,
+  ];
+  return {
+    ...focus,
+    edition: index,
+    title: titles[index],
+    paragraph: paragraphs[index],
+  };
+}
+
+function letterLines(index, kind, a, b) {
+  if (kind === 'morning') {
+    return [
+      `早上醒来，昨晚这一觉${a}。早上这顿奶，你${b}。`,
+      `你早上醒来的时候，昨晚那一觉已经${a}。今天的第一顿奶${b}。`,
+      `早上醒来，算下来昨晚这一觉${a}。早上的奶，你${b}。`,
+      `早上醒来，昨晚那一觉${a}。早上喝的这顿奶${b}。`,
+      `早上醒来时，昨晚的一觉${a}。今天早上的奶，你${b}。`
+    ][index];
+  }
+  if (kind === 'midday') {
+    return [
+      `午餐吃的是${a}。下午，你睡了午觉。`,
+      `今天的午餐是${a}。到了下午，你睡了个午觉。`,
+      `午餐吃了${a}。到了下午，你睡了午觉。`,
+      `午餐你吃了${a}。下午的时候，你睡了午觉。`,
+      `这顿午餐是${a}。下午，你睡了个午觉。`
+    ][index];
+  }
+  if (kind === 'evening') {
+    return [
+      `晚饭吃了${a}。晚上喝过奶，后来你入睡了。`,
+      `晚饭吃的是${a}。晚上喝了奶。后来，你入睡了。`,
+      `今天的晚饭是${a}。晚上喝了奶。后来你入睡了。`,
+      `晚饭你吃了${a}。到了晚上喝了奶。后来，你入睡了。`,
+      `这顿晚饭是${a}。晚上喝过奶。后来，你入睡了。`
+    ][index];
+  }
+  return '';
+}
+
+function storyParagraphs(clauses, focus) {
+  if (!Array.isArray(clauses) || clauses.length === 0) return '';
+  const voice = focus && typeof focus.voice === 'string' ? focus.voice : 'parent_zhougong';
+  const focusPara = focus && typeof focus.paragraph === 'string' ? focus.paragraph.trim() : '';
+
+  const withPeriod = (text) => {
+    const s = String(text || '').trim();
+    if (!s) return '';
+    return /[。！？]$/.test(s) ? s : `${s}。`;
+  };
+
+  const isFocus = (text) => Boolean(focusPara && String(text || '').trim() === focusPara);
+
+  const renderMorningPair = (subj, sleepCmp, milkCmp) => {
+    if (Number.isInteger(focus?.edition)) return letterLines(focus.edition, 'morning', sleepCmp, milkCmp);
+    switch (voice) {
+      case 'baby_milk':
+        return `我早上醒来。这一觉${sleepCmp}，早上的奶倒${milkCmp}。`;
+      case 'storybook_dream':
+        return `${subj ? `故事从${subj}早上醒来写起` : '故事从早上醒来写起'}。昨夜${sleepCmp}，早上的奶${milkCmp}。`;
+      case 'parent_quiet':
+        return `这一天从早上醒来记起，${subj ? `${subj}` : '这一觉'}${sleepCmp}。早上的奶也记下，${milkCmp}。`;
+      case 'storybook_warm':
+        return `新的一页写到${subj}早上醒来，昨夜${sleepCmp}。早上的奶则${milkCmp}。`;
+      case 'parent_zhougong':
+      default:
+        return `早上醒来，昨晚这一觉${sleepCmp}。早上这顿奶，你${milkCmp}。`;
+    }
+  };
+
+  const renderMiddayPair = (subj, dish) => {
+    if (Number.isInteger(focus?.edition)) return letterLines(focus.edition, 'midday', dish);
+    switch (voice) {
+      case 'baby_milk':
+        return `我午餐吃了${dish}，下午还睡了午觉。`;
+      case 'storybook_dream':
+        return `${subj}午餐吃的是${dish}，下午睡了午觉。`;
+      case 'parent_quiet':
+        return `午餐这顿吃了${dish}，下午睡了午觉。`;
+      case 'storybook_warm':
+        return `${subj}午餐吃了${dish}，下午睡了午觉。`;
+      case 'parent_zhougong':
+      default:
+        return `午餐吃了${dish}，下午也睡了午觉。`;
+    }
+  };
+
+  const renderEveningTriple = (subj, dinner) => {
+    if (Number.isInteger(focus?.edition)) return letterLines(focus.edition, 'evening', dinner);
+    switch (voice) {
+      case 'baby_milk':
+        return `晚饭我吃了${dinner}。晚上喝了奶，后来就入睡了。`;
+      case 'storybook_dream':
+        return `晚饭吃的是${dinner}。晚上喝过奶，后来${subj}入睡了。`;
+      case 'parent_quiet':
+        return `晚饭吃了${dinner}。晚上喝了奶，再往下写，就是你入睡的时间了。`;
+      case 'storybook_warm':
+        return `晚饭是${dinner}。晚上喝了奶，${subj}的故事就写到入睡这一刻。`;
+      case 'parent_zhougong':
+      default:
+        return `晚饭吃了${dinner}，晚上喝了奶。这一天就写到你入睡了。`;
+    }
+  };
+
+  const morningWakeRe = /^早上醒来，([^，。]*?)(比昨天(?:多睡|少睡)[^，。]*)$/;
+  const morningMilkRe = /^([^，。]*?)早上的奶(比平时(?:多喝|少喝)[^，。]*)$/;
+  const lunchRe = /^()午餐吃了(.+)$/;
+  const napRe = /^([^，。]*?)下午睡了午觉$/;
+  const dinnerRe = /^()晚饭吃了(.+)$/;
+  const eveningMilkRe = /^([^，。]*?)晚上喝了奶$/;
+  const nightSleepRe = /^([^，。]*?)晚上开始夜睡$/;
+
+  const list = clauses.map((c) => String(c || '').trim()).filter(Boolean);
+  const paragraphs = [];
+  let buffer = [];
+
+  const flushBuffer = () => {
+    if (buffer.length > 0) {
+      paragraphs.push(buffer.join(''));
+      buffer = [];
+    }
+  };
+
+  for (let i = 0; i < list.length; ) {
+    const cur = list[i];
+    if (isFocus(cur)) {
+      flushBuffer();
+      paragraphs.push(withPeriod(cur));
+      i += 1;
+      continue;
+    }
+
+    if (i + 2 < list.length && !isFocus(list[i + 1]) && !isFocus(list[i + 2])) {
+      const mDinner = cur.match(dinnerRe);
+      const mMilk = list[i + 1].match(eveningMilkRe);
+      const mSleep = list[i + 2].match(nightSleepRe);
+      if (mDinner && mMilk && mSleep) {
+        const subj = mSleep[1] || mDinner[1] || mMilk[1] || '';
+        buffer.push(renderEveningTriple(subj, mDinner[2]));
+        i += 3;
+        continue;
+      }
+    }
+
+    if (i + 1 < list.length && !isFocus(list[i + 1])) {
+      const mWake = cur.match(morningWakeRe);
+      const mMilk = list[i + 1].match(morningMilkRe);
+      if (mWake && mMilk) {
+        buffer.push(renderMorningPair(mWake[1] || '', mWake[2], mMilk[2]));
+        i += 2;
+        continue;
+      }
+
+      const mLunch = cur.match(lunchRe);
+      const mNap = list[i + 1].match(napRe);
+      if (mLunch && mNap) {
+        const subj = mLunch[1] || mNap[1] || '';
+        buffer.push(renderMiddayPair(subj, mLunch[2]));
+        i += 2;
+        continue;
+      }
+    }
+
+    buffer.push(withPeriod(cur));
+    i += 1;
+  }
+
+  flushBuffer();
+  return paragraphs.filter(Boolean).join('\n\n');
+}
+
+function composePeriodSentence(bucket, items, verifiedComparisons, style, name, endedSleepIds, historical, focus = null, snapshot = false) {
   const clauses = [];
   const prefix = bucket === 'morning' ? '早上' : bucket === 'midday' ? '中午' : '晚上';
   const subject = style === 'baby' ? '我' : style === 'storybook' ? name : '';
@@ -319,32 +686,35 @@ function composePeriodSentence(bucket, items, verifiedComparisons, style, name, 
   let mentionedWater = false;
 
   for (const event of items) {
+    const period = timeWord(event.time);
     if (event.kind === 'sleepEnd' && event.sleepType === '夜间睡眠') {
+      const wake = historical ? '早上' : period;
       const mag = nightMagnitude(verifiedComparisons.get(event));
       if (mag) {
-        clauses.push(style === 'baby' ? `早上醒来，我${mag}` : style === 'storybook' ? `早上醒来，${name}${mag}` : `早上醒来，${mag}`);
+        clauses.push(`${wake}醒来，${subject}${mag}`);
       } else {
-        clauses.push(style === 'baby' ? '早上结束了夜里的睡眠' : `${subject ? subject : ''}早上结束了夜里的睡眠`);
+        clauses.push(`${style === 'storybook' ? name : ''}${wake}结束了夜里的睡眠`);
       }
     } else if (event.kind === 'sleepEnd' && event.sleepType === '小睡') {
       if (!mentionedNap) {
         mentionedNap = true;
-        const when = bucket === 'morning' ? '上午' : bucket === 'midday' ? '下午' : '傍晚';
-        clauses.push(bucket === 'midday' ? '下午睡了午觉' : `${when}小睡了一会儿`);
+        const when = !historical ? period : bucket === 'morning' ? '上午' : bucket === 'midday' ? '下午' : '傍晚';
+        clauses.push(when === '下午' ? '下午睡了午觉' : `${when}小睡了一会儿`);
       }
     } else if (event.kind === 'sleepStart') {
       if (event.id && endedSleepIds.has(event.id)) continue;
       if (event.sleepType === '夜间睡眠') {
-        clauses.push(style === 'baby' ? '晚上开始夜睡' : `${subject ? subject : ''}晚上开始夜睡`);
+        clauses.push(`${style === 'storybook' ? name : ''}${historical ? '晚上' : period}开始夜睡`);
       } else if (!mentionedNap) {
         mentionedNap = true;
-        const when = bucket === 'morning' ? '上午' : bucket === 'midday' ? '下午' : '晚上';
+        const when = !historical ? period : bucket === 'morning' ? '上午' : bucket === 'midday' ? '下午' : '晚上';
         clauses.push(`${when}开始小睡`);
       }
     } else if (event.kind === 'milk') {
       const comp = verifiedComparisons.get(event);
       const mag = milkMagnitude(comp);
-      const milkWhen = bucket === 'morning'
+      const milkWhen = !historical ? period
+        : bucket === 'morning'
         ? (event.time && event.time.getHours() >= 9 ? '上午' : '早上')
         : (bucket === 'midday' ? '下午' : '晚上');
       if (mag) {
@@ -362,9 +732,10 @@ function composePeriodSentence(bucket, items, verifiedComparisons, style, name, 
       }
     } else if (event.kind === 'meal') {
       const food = sanitizeProseFood(event.food);
-      const mealWord = event.slot === '早餐' || (bucket === 'morning' && !event.slot)
+      const mealBucket = event.time.getHours() === 11 ? 'midday' : bucket;
+      const mealWord = event.slot === '早餐' || (mealBucket === 'morning' && !event.slot)
         ? '早餐'
-        : event.slot === '午餐' || (bucket === 'midday' && !event.slot)
+        : event.slot === '午餐' || (mealBucket === 'midday' && !event.slot)
           ? '午餐'
           : event.slot === '晚餐' || (bucket === 'evening' && !event.slot)
             ? '晚饭'
@@ -372,7 +743,9 @@ function composePeriodSentence(bucket, items, verifiedComparisons, style, name, 
       if (food) clauses.push(`${mealWord}吃了${food}`);
       else clauses.push(`记了一顿${mealWord}`);
     } else if (event.kind === 'moment') {
-      if (isProseSafeText(event.note)) {
+      if (focus?.event === event) {
+        clauses.push(focus.paragraph);
+      } else if (isProseSafeText(event.note)) {
         clauses.push(`记下了一段小事：${clean(event.note).replace(/[。！？]+$/u, '')}`);
       }
     } else if (event.kind === 'mealMoment') {
@@ -380,14 +753,15 @@ function composePeriodSentence(bucket, items, verifiedComparisons, style, name, 
         clauses.push(`餐食随记写着「${clean(event.note).replace(/[。！？]+$/u, '')}」`);
       }
     } else if (event.kind === 'task') {
-      clauses.push(`${prefix}作息表里勾了${event.taskName}`);
+      clauses.push(`${historical ? prefix : period}作息表里勾了${event.taskName}`);
     }
   }
   if (!clauses.length) return '';
-  return clauses.join('；') + '。';
+  if (focus) return storyParagraphs(clauses, focus);
+  return clauses.join(snapshot ? '；' : '。') + '。';
 }
 
-function composeLockedBody(events, verifiedComparisons, hasConflictingSleep, mainCandidate, style, name, narrative = null) {
+function composeLockedBody(events, verifiedComparisons, hasConflictingSleep, mainCandidate, style, name, narrative = null, legacy = false, historical = false, snapshot = false, focus = null, r66 = false) {
   const consumed = new Set(mainCandidate ? [mainCandidate.key] : []);
   const endedSleepIds = new Set(events.filter(e => e.kind === 'sleepEnd' && e.id).map(e => e.id));
   const paragraphs = [];
@@ -404,19 +778,59 @@ function composeLockedBody(events, verifiedComparisons, hasConflictingSleep, mai
       continue;
     }
     const hour = event.time.getHours();
-    if (hour < 11) buckets.morning.push(event);
+    if (hour < (historical ? 11 : 12)) buckets.morning.push(event);
     else if (hour < 17) buckets.midday.push(event);
     else buckets.evening.push(event);
   }
 
   const periodLines = [];
+  const focusPara = focus && typeof focus.paragraph === 'string' ? focus.paragraph.trim() : '';
   for (const key of ['morning', 'midday', 'evening']) {
-    const line = composePeriodSentence(key, buckets[key], verifiedComparisons, style, name, endedSleepIds);
-    if (line) periodLines.push(line);
+    const line = composePeriodSentence(key, buckets[key], verifiedComparisons, style, name, endedSleepIds, historical, focus, snapshot);
+    const hasFocus = Boolean(focusPara && line && line.includes(focusPara));
+    let isTransition = false;
+    if (!snapshot && narrative?.[key]) {
+      const text = narrative[key];
+      // A transition labels the entire paragraph, even if several events share a bucket.
+      const eventPeriods = buckets[key].map(event => timeWord(event.time));
+      const asideOk = acceptsAside(text, key, eventPeriods);
+      if (r66) {
+        isTransition = asideOk;
+        if (!line || !isTransition) {
+          narrative[key] = '';
+        }
+      } else {
+        const hasTimeWord = /(?:清晨|早上|上午|中午|午后|下午|傍晚|晚上|夜里|深夜)/.test(text);
+        isTransition = asideOk && hasTimeWord;
+        const isSafeNote = asideOk || (!checkReflection(text, key) && isPersonalNote(text));
+        const afternoonOk = !text.includes('这个下午') || eventPeriods.includes('下午');
+        const nightOk = !/(?:晚安|好梦)/.test(text) || key === 'evening';
+        const needsColor = /(?:颜色|一红一黄|顺序)/.test(text);
+        const noteColors = new Set(String(focus?.event?.note || '').match(/[红黄蓝绿白黑粉紫橙灰棕]/g) || []);
+        const colorOk = !needsColor || (hasFocus && noteColors.size >= 2 && (!text.includes('一红一黄') || (noteColors.has('红') && noteColors.has('黄'))));
+        if (!line || !isSafeNote || !afternoonOk || !nightOk || !colorOk) {
+          narrative[key] = '';
+        }
+      }
+    }
+    if (line) {
+      if (!legacy && narrative?.[key]) {
+        if (r66 || isTransition || snapshot) {
+          periodLines.push(`${narrative[key]}\n${line}`);
+        } else if (hasFocus) {
+          const focusAnchor = !focusPara.endsWith('。') && line.includes(`${focusPara}。`) ? `${focusPara}。` : focusPara;
+          periodLines.push(line.replace(focusAnchor, `${focusAnchor}\n${narrative[key]}`));
+        } else {
+          periodLines.push(`${line}\n${narrative[key]}`);
+        }
+      } else {
+        periodLines.push(line);
+      }
+    }
   }
   if (periodLines.length) {
-    const bridge = ['morning', 'midday', 'evening'].map(key => narrative?.[key] ? narrative[key] : '').filter(Boolean);
-    paragraphs.push(bridge.length ? periodLines.map((line, index) => bridge[index] ? `${bridge[index]}\n${line}` : line).join('\n\n') : periodLines.join('\n'));
+    const bridge = legacy ? ['morning', 'midday', 'evening'].map(key => narrative?.[key] || '').filter(Boolean) : [];
+    paragraphs.push(bridge.length ? periodLines.map((line, index) => bridge[index] ? `${bridge[index]}\n${line}` : line).join('\n\n') : periodLines.join(focus ? '\n\n' : '\n'));
   }
 
   const extraClauses = [];
@@ -456,14 +870,15 @@ function isSafeNarrativeText(value) {
     && !/[0-9０-９]/u.test(text) && !/\d{1,2}:\d{2}|\d+\s*(?:ml|毫升|g|克|分钟|小时|kg|cm)/iu.test(text)
     && !/[\u0000-\u001f]/u.test(text);
 }
-function normalizeNarrative(value) {
+function normalizeNarrative(value, historical = false) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
     || Object.keys(value).some(key => !NARRATIVE_KEYS.has(key))) return null;
   const narrative = {};
   for (const key of NARRATIVE_KEYS) {
-    if (typeof value[key] !== 'string' || !isSafeNarrativeText(value[key])) return null;
-    if (key !== 'title' && NARRATIVE_FACT_CUE_RE.test(value[key])) return null;
-    narrative[key] = clean(value[key]);
+    if (typeof value[key] !== 'string') return null;
+    const safe = isSafeNarrativeText(value[key]) && (key === 'title' || !NARRATIVE_FACT_CUE_RE.test(value[key]));
+    if (!safe) return null;
+    narrative[key] = historical || key === 'title' || (!checkReflection(value[key], key) && ((['morning', 'midday', 'evening'].includes(key) && isPersonalNote(value[key])) || acceptsAside(value[key], key))) ? clean(value[key]) : '';
   }
   return narrative;
 }
@@ -495,7 +910,11 @@ export function combineCuratedBody(lockedBody, reflection = '') {
   return extra ? `${locked}\n\n${extra}` : locked;
 }
 
-export function generateCuratedDiaryDraft(facts, { style = 'parent', mainId, reflectionId, mode = 'local', narrative } = {}) {
+export function generateCuratedDiaryDraft(facts, options = {}) {
+  return renderDraft(facts, options, false);
+}
+
+function renderDraft(facts, { style = 'parent', mainId, reflectionId, mode = 'local', narrative }, legacy, historical = false, snapshot = false, r66 = false, r67 = false) {
   if (!STYLES.has(style)) throw new RangeError('未知日记风格');
   const { events, hasConflictingSleep, verifiedComparisons, name } = extractDiaryEvidence(facts);
   if (!events.length && !hasConflictingSleep) {
@@ -517,16 +936,54 @@ export function generateCuratedDiaryDraft(facts, { style = 'parent', mainId, ref
 
   const flags = buildContextFlags(events, verifiedComparisons, chosenMain);
   const allowedReflections = eligibleReflections(flags);
-  const chosenReflectionId = reflectionId === undefined ? defaultReflectionId(flags) : reflectionId;
+  let chosenReflectionId = reflectionId === undefined ? defaultReflectionId(flags) : reflectionId;
+  if (
+    !snapshot &&
+    !r66 &&
+    !r67 &&
+    reflectionId === undefined &&
+    !chosenMain &&
+    (events.some((event) => event.kind === 'moment') ||
+      (events.length > 0 &&
+        events.every(
+          (event) => event.kind === 'milk' || event.kind === 'meal' || event.kind === 'water'
+        )) ||
+      chosenReflectionId === 'daily_warm')
+  ) {
+    chosenReflectionId = null;
+  }
   let reflectionObj = null;
   if (chosenReflectionId !== null) {
     reflectionObj = allowedReflections.find(r => r.id === chosenReflectionId) || null;
+    if (!reflectionObj && snapshot && chosenReflectionId === 'milk_less_guess'
+        && [...verifiedComparisons.values()].some(c => c.unit === 'ml' && c.current === 0 && c.delta < -10)) {
+      reflectionObj = REFLECTION_POOL.find(r => r.id === chosenReflectionId);
+    }
     if (!reflectionObj) throw new Error('感想候选项无效');
   }
 
-  const normalizedNarrative = normalizeNarrative(narrative);
-  const title = normalizedNarrative?.title || titleFor(chosenMain, events, style, name);
-  const lockedBody = composeLockedBody(events, verifiedComparisons, hasConflictingSleep, chosenMain, style, name, normalizedNarrative);
+  const normalizedNarrative = normalizeNarrative(narrative, snapshot);
+  if (!snapshot && normalizedNarrative?.title && !supportedTitle(normalizedNarrative.title, chosenMain?.summary || '')) {
+    normalizedNarrative.title = '';
+  }
+  const baseFocus = !chosenMain && !snapshot ? storyFocus(events, style, reflectionObj?.id || '', name) : null;
+  const plainEvent = !chosenMain && !snapshot && !r66 && !r67 && !baseFocus
+    ? (Array.isArray(events) ? events : []).find((event) => (
+      event
+      && event.kind === 'moment'
+      && event.time
+      && typeof event.note === 'string'
+      && isProseSafeText(event.note)
+      && !NEGATION_RE.test(event.note)
+      && !OTHER_SUBJECT_RE.test(event.note)
+    )) || null
+    : null;
+  const plainFocus = plainEvent ? { event: plainEvent, title: '', paragraph: plainEvent.note.trim(), para: plainEvent.note.trim() } : null;
+  if (!snapshot && !r66 && !r67) selectStoryNote(normalizedNarrative, events, chosenMain, baseFocus || plainFocus, verifiedComparisons);
+
+  const focus = (!r66 && normalizedNarrative && style === 'parent' && baseFocus ? letterFocus(baseFocus, normalizedNarrative, r67) : baseFocus) || plainFocus;
+  const title = normalizedNarrative?.title || focus?.title || titleFor(chosenMain, events, style, name);
+  const lockedBody = composeLockedBody(events, verifiedComparisons, hasConflictingSleep, chosenMain, style, name, normalizedNarrative, legacy, historical, snapshot, focus, r66);
   const reflection = normalizedNarrative ? '' : reflectionObj ? reflectionObj.texts[style] : '';
   const body = combineCuratedBody(lockedBody, reflection);
   return {
@@ -545,24 +1002,37 @@ export function generateCuratedDiaryDraft(facts, { style = 'parent', mainId, ref
   };
 }
 
-export function verifyCuratedDraft(facts, { style, title, body, curated }) {
+export function verifyCuratedDraft(facts, { style, title, body, curated }, { allowLegacy = false } = {}) {
   if (!curated || typeof curated !== 'object' || curated.version !== 1) return false;
   if (!['local', 'ai'].includes(curated.mode)) return false;
   if (typeof curated.lockedBody !== 'string' || !curated.lockedBody.trim()) return false;
   if (typeof curated.reflection !== 'string' || curated.reflection.length > 300) return false;
-  const narrative = curated.narrative === undefined ? undefined : normalizeNarrative(curated.narrative);
+  const narrative = curated.narrative === undefined ? undefined : normalizeNarrative(curated.narrative, allowLegacy);
   if (curated.narrative !== undefined && !narrative) return false;
   try {
-    const expected = generateCuratedDiaryDraft(facts, {
-      style,
-      mainId: curated.mainId,
-      reflectionId: curated.reflectionId,
-      narrative,
-      mode: curated.mode
-    });
-    if (!expected.curated) return false;
-    if (title !== expected.title) return false;
-    if (curated.lockedBody !== expected.curated.lockedBody) return false;
+    const matches = draft => Boolean(draft?.curated) && title === draft.title &&
+      curated.lockedBody === draft.curated.lockedBody &&
+      (!narrative || [...NARRATIVE_KEYS].every(key => curated.narrative[key] === draft.curated.narrative?.[key]));
+    const tryRender = (legacy, snapshot, allow, r66 = false, r67 = false) => {
+      try {
+        return matches(renderDraft(facts, {
+          style,
+          mainId: curated.mainId,
+          reflectionId: curated.reflectionId,
+          narrative,
+          mode: curated.mode
+        }, legacy, snapshot, allow, r66, r67));
+      } catch {
+        return false;
+      }
+    };
+    // Only previously stored snapshots may match the earlier time buckets and paragraph grouping.
+    const matchedLegacy = allowLegacy && (
+      [[false, true], [true, true], [false, false]].some(([legacy, snapshot]) => tryRender(legacy, snapshot, true, false))
+      || tryRender(false, false, false, true)
+      || tryRender(false, false, false, false, true)
+    );
+    if (!matchedLegacy && !tryRender(false, false, false, false)) return false;
     if (body !== combineCuratedBody(curated.lockedBody, curated.reflection)) return false;
     return true;
   } catch {
@@ -652,6 +1122,24 @@ export function buildCuratedNarrativeRequest(facts, { style = 'parent' } = {}) {
     if (typeof selection.mainId !== 'string' || !mainKeyByOpaque.has(selection.mainId)) {
       throw new Error('AI 未通过主线校验，原稿保留。');
     }
+    if (selection && selection.mainId === 'none') {
+      const focus = storyFocus(events, style, '', '宝宝');
+      if (focus && focus.event && focus.event.time) {
+        const hour = focus.event.time.getHours();
+        const slot = hour < 12 ? 'morning' : hour < 17 ? 'midday' : 'evening';
+        const raw = selection[slot];
+        const action = String(focus.event.note || '').trim().replace(/[。！]+$/, '');
+        if (typeof raw === 'string' && raw.length <= 220 && action) {
+          const trimmed = raw.trim();
+          if (trimmed.startsWith(`${action}，`)) {
+            const tail = trimmed.slice(action.length + 1).trim();
+            if (tail && isPersonalNote(tail) && !checkReflection(tail, slot)) {
+              selection = { ...selection, [slot]: tail };
+            }
+          }
+        }
+      }
+    }
     const narrative = normalizeNarrative({ title: selection.title, opening: selection.opening, morning: selection.morning,
       midday: selection.midday, evening: selection.evening, ending: selection.ending });
     if (!narrative) throw new Error('AI 叙事含有未授权事实或格式异常，原稿保留。');
@@ -712,9 +1200,9 @@ export function buildDiaryRecordCard(facts) {
         mealGramCount++;
         mealGrams += Number(gramMatch[1]);
       }
-      const slot = event.slot ? `${event.slot} ` : '';
       const portion = event.portion ? `（${event.portion}）` : '';
-      items.push({ time, text: `实际餐食：${slot}${event.food}${portion}` });
+      const slot = event.slot ? event.slot + " " : "";
+      items.push({ time, text: "实际餐食：" + slot + event.food + portion });
     } else if (event.kind === 'checkedMeal') {
       items.push({ time, text: `菜单勾选：${event.food}（仅标记吃过，未记实际用餐）` });
     } else if (event.kind === 'moment') {
@@ -739,11 +1227,11 @@ export function buildDiaryRecordCard(facts) {
       const diffText = diff === 0 ? '持平' : `${diff > 0 ? '多' : '少'} ${durationText(Math.abs(diff))}`;
       comparisons.push(`夜睡对比：本次 ${durationText(comp.current)}，昨天 ${durationText(comp.reference)}（${diffText}）`);
     } else if (comp.kind === 'firstMilkRecent') {
-      const diff = comp.current - comp.reference;
+      const diff = comp.delta;
       const diffText = diff === 0 ? '持平' : `${diff > 0 ? '多' : '少'} ${formatNum(Math.abs(diff))} ml`;
       comparisons.push(`首顿奶对比：本次 ${formatNum(comp.current)} ml，近 7 天 ${comp.sampleCount} 个有效日中位数 ${formatNum(comp.reference)} ml（${diffText}）`);
     } else if (comp.kind === 'firstMilk') {
-      const diff = comp.current - comp.reference;
+      const diff = comp.delta;
       const diffText = diff === 0 ? '持平' : `${diff > 0 ? '多' : '少'} ${formatNum(Math.abs(diff))} ml`;
       comparisons.push(`首顿奶对比：本次 ${formatNum(comp.current)} ml，昨天 ${formatNum(comp.reference)} ml（${diffText}）`);
     }

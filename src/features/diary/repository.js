@@ -160,7 +160,7 @@ export function isDiaryRecord(record) {
       title: record.title,
       body: record.body,
       curated: record.curated
-    });
+    }, { allowLegacy: true });
 }
 
 function assertDiaryRecord(record, babyId, date) {
@@ -190,7 +190,7 @@ export async function saveDiary(repository, { babyId, date, title, body, style, 
   if (curated !== undefined && curated !== null) {
     if (!isObject(curated)) throw new Error('日记内容无效');
     persistedCurated = copyCurated(curated);
-    if (!isCuratedMeta(persistedCurated, body) || !verifyCuratedDraft(evidence, { style, title, body, curated: persistedCurated })) {
+    if (!isCuratedMeta(persistedCurated, body)) {
       throw new Error('日记内容无效');
     }
   }
@@ -198,6 +198,10 @@ export async function saveDiary(repository, { babyId, date, title, body, style, 
     if (!await tx.get('babies', babyId)) throw new Error('找不到日记所属宝宝');
     const previous = await tx.get(STORE, id);
     if (previous !== undefined) assertDiaryRecord(previous, babyId, date);
+    if (persistedCurated && !verifyCuratedDraft(evidence, { style, title, body, curated: persistedCurated }, {
+      allowLegacy: previous?.curated?.lockedBody === persistedCurated.lockedBody && previous.title === title
+        && JSON.stringify(previous.curated.narrative) === JSON.stringify(persistedCurated.narrative)
+    })) throw new Error('日记内容无效');
     const time = now();
     if (!isTimestamp(time)) throw new Error('日记保存时间无效');
     const updatedAt = previous && Date.parse(previous.updatedAt) > Date.parse(time) ? previous.updatedAt : time;

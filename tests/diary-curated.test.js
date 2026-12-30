@@ -376,6 +376,25 @@ test('AI constrained selection protocol selects vetted IDs only, never injects m
   assert.equal(legacyRes.style, 'parent');
 });
 
+test('old meal snapshots retain their original locked text',async()=>{
+  const repo=makeWalkingDayRepo();
+  const facts={babyId:'b1',babyName:'小团子',date:day,entries:[
+    {kind:'meal',id:'b',occurredAt:at(day,12,15),label:'实际餐食记录：番茄牛肉面',detail:'关联餐次：晚餐',private:false},
+    {kind:'meal',id:'a',occurredAt:at(day,18,40),label:'实际餐食记录：南瓜软饭',detail:'关联餐次：午餐',private:false}
+  ]};
+  const draft=buildCuratedNarrativeRequest(facts).resolveNarrative({mainId:'none',title:'',opening:'',morning:'',midday:'',evening:'到了晚上。',ending:''});
+  assert.match(draft.body,/晚饭吃了番茄牛肉面。\s+到了晚上。\s+午餐吃了南瓜软饭。/);
+  const oldBody='到了晚上。\n晚饭吃了番茄牛肉面。\n\n午餐吃了南瓜软饭。';
+  const old={babyId:'b1',date:day,facts,...draft,body:oldBody,curated:{...draft.curated,lockedBody:oldBody}};
+  await assert.rejects(saveDiary(repo,old),/日记内容无效/);
+  await saveDiary(repo,{babyId:'b1',date:day,facts,...draft});
+  const saved=await getDiary(repo,{babyId:'b1',date:day});
+  const restored=new MemoryRepository({babies:[{id:'b1',name:'小梨'}],growthDiaries:[{...saved,...old}]});
+  assert.equal((await getDiary(restored,old)).body,oldBody);
+  await saveDiary(restored,{...old,body:oldBody+'\n\n晚安。',curated:{...old.curated,reflection:'晚安。'}});
+  await assert.rejects(saveDiary(restored,{...old,body:oldBody+'假',curated:{...old.curated,lockedBody:oldBody+'假'}}),/日记内容无效/);
+});
+
 test('narrative-v1 keeps facts local and only accepts safe prose fragments', async () => {
   const repo = makeWalkingDayRepo();
   const facts = await buildDiaryFacts(repo, { babyId: 'b1', date: day, now });
@@ -422,4 +441,50 @@ test('narrative-v1 title survives save, reload, and backup round-trip', async ()
   const roundTrip = await getDiary(restored, { babyId: 'b1', date: day });
   assert.equal(roundTrip.title, '你会自己走路啦');
   assert.equal(roundTrip.curated.narrative.title, '你会自己走路啦');
+});
+
+test('AI additions cannot reverse milk, move an event or introduce an unsupported detail',async()=>{
+  const repo=makeWalkingDayRepo();
+  const facts=await buildDiaryFacts(repo,{babyId:'b1',date:day,now});
+  const request=buildCuratedNarrativeRequest(facts);
+  const mainId=request.payload.mainCandidates[0].id;
+  const base={mainId,title:'你会自己走路啦',opening:'我真开心。',morning:'',midday:'',evening:'到了晚上。',ending:'晚安，小家伙。'};
+  const good=request.resolveNarrative(base);
+  assert.match(good.body,/比平时少喝了一点/);
+  assert.match(good.body,/我真开心。/);
+  assert.match(good.body,/晚安，小家伙。/);
+  for(const [field,value] of [
+    ['morning','上午那顿奶比平时多喝了一点。'],['morning','昨晚多睡了四十分钟，所以今天醒得更晚。'],
+    ['morning','到了晚上。'],['evening','早上你喝了奶。'],['midday','你抬头看了我一眼。'],
+    ['opening','是不是下午玩球才少喝的呢？'],['ending','你专注地笑了。'],['ending','汤底有点酸。'],
+    ['midday','下午四点你才睡醒。'],['ending','你把积木稳稳地放好了。'],
+    ['title','你会自己走路还会跑啦'],['title','你会自己走路的那个雨天']
+  ]){
+    const draft=request.resolveNarrative({...base,[field]:value});
+    assert.equal(draft.curated.narrative[field],'',value);
+    assert.equal(draft.body,request.resolveNarrative({...base,[field]:''}).body);
+    assert.ok(!draft.title.includes(value));
+  }
+  const bad='上午那顿奶比平时多喝了一点。';
+  const lockedBody=good.body.replace('我真开心。',bad);
+  await assert.rejects(saveDiary(repo,{...good,babyId:'b1',date:day,facts,body:lockedBody,
+    curated:{...good.curated,lockedBody,narrative:{...good.curated.narrative,opening:bad}}}),/日记内容无效/);
+  await saveDiary(repo,{...good,babyId:'b1',date:day,facts});
+  await assert.rejects(saveDiary(repo,{...good,babyId:'b1',date:day,facts,title:'你会自己走路还会跑啦',
+    curated:{...good.curated,narrative:{...good.curated.narrative,title:'你会自己走路还会跑啦'}}}),/日记内容无效/);
+});
+
+test('milk time follows local clock boundaries and the first feed drives comparison both ways',async()=>{
+  for(const [hour,when] of [[2,'凌晨'],[8,'早上'],[11,'上午'],[12,'中午'],[13,'下午'],[20,'晚上']]){
+    const repo=new MemoryRepository({babies:[{id:'b1',name:'合成'}], dailyRecords:[
+      {id:'m',babyId:'b1',type:'milk',value:200,unit:'ml',occurredAt:at(day,hour,15)},
+      ...[yesterday,'2026-12-22','2026-12-21'].map((date,i)=>({id:'prev'+i,babyId:'b1',type:'milk',value:180,unit:'ml',occurredAt:at(date,8)}))
+    ]});
+    const facts=await buildDiaryFacts(repo,{babyId:'b1',date:day,now});
+    const draft=buildCuratedNarrativeRequest(facts).resolveNarrative({mainId:'none',title:'',opening:'',morning:'比平时少喝了一点。',midday:'',evening:'',ending:''});
+    assert.ok(draft.body.includes(when+'的奶比平时多喝了一点'),draft.body);
+    assert.doesNotMatch(draft.body,/少喝/);
+    await saveDiary(repo,{babyId:'b1',date:day,facts,...draft});
+    assert.equal((await getDiary(repo,{babyId:'b1',date:day})).body,draft.body);
+  }
 });

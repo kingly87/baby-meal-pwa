@@ -43,8 +43,7 @@ test('narrative-v1 worker returns only validated prose fragments', async () => {
       mainId: narrative.payload.mainCandidates[0].id, title: '', opening: '08:00', morning: '', midday: '', evening: '', ending: ''
     }) } }] })
   });
-  assert.equal(bad.status, 200);
-  assert.equal((await bad.json()).opening, '');
+  assert.equal(bad.status, 422);
 });
 test('narrative-v1 safely falls back when the model title is generic', async () => {
   const narrative = buildCuratedNarrativeRequest(facts, { style: 'parent' });
@@ -75,27 +74,31 @@ test('narrative-v1 client consumes the Worker envelope and rejects unexpected da
     await assert.rejects(run(patch),/原稿保留/);
   }
 });
-test('narrative-v1 safely drops invalid prose fragments without exposing generated text',async()=>{
+// Exercise the same error path as the phone without sending any data upstream.
+test('narrative-v1 explains rejections without exposing generated text',async()=>{
   const base={mainId:'none',title:'',opening:'',morning:'',midday:'',evening:'',ending:''};
   for(const [patch,expected] of [
-    [{morning:'秘密08:00'},/上午.*时间/],[{midday:'秘密180ml'},/午间.*数量/],[{evening:'秘密小睡'},/晚间.*睡眠/],
-    [{opening:'秘密开始'},/开头.*开始/],[{ending:'秘密电话'},/结尾.*敏感/],[{title:null},/标题.*文本/],
-    [{mainId:'秘密'},/主线.*候选/],[{秘密:true},/多余字段/],
-    [{ending:'甲'.repeat(221)},/结尾.*220/],[{opening:'喝奶'},/开头.*饮食/],[{ending:'走路'},/结尾.*成长/],
-    [{opening:'１２'},/开头.*数字/],['[]',/整体格式.*对象/],['秘密',/JSON/],['length',/未完成/],['',/有效文本/],['甲'.repeat(2001),/2000/]
+    [{morning:'秘密08:00'},/上午.*时间/],[{midday:'秘密180ml'},/午间.*数量/],
+    [{evening:'秘密小睡'},/晚间.*睡眠/],[{opening:'秘密开始'},/开头.*开始/],
+    [{ending:'秘密电话'},/结尾.*敏感/],[{title:null},/标题.*文本/],
+    [{morning:undefined},/上午.*缺少/],[{mainId:'秘密'},/主线.*候选/],
+    [{秘密:true},/多余字段/],[{ending:'甲'.repeat(221)},/结尾.*220/],
+    [{opening:'喝奶'},/开头.*饮食/],[{ending:'走路'},/结尾.*成长/],
+    [{opening:'１２'},/开头.*数字/],['[]',/整体格式.*对象/],
+    ['秘密',/JSON/],['length',/未完成/],['',/有效文本/],['甲'.repeat(2001),/2000/]
   ]){
-    const isStructural=typeof patch==='string'||Object.hasOwn(patch,'mainId')||Object.hasOwn(patch,'秘密')||Object.values(patch).some(value=>value===undefined);
-    const result=await (isStructural?assert.rejects(generateCuratedNarrativeDiary(facts,{config,confirm:()=>true,fetcher:async(url,init)=>{
-      const res=await handler(request(config.token,origin,JSON.parse(init.body)),env,{fetcher:async()=>Response.json({choices:[{finish_reason:patch==='length'?'length':'stop',message:{content:typeof patch==='string'?patch:JSON.stringify({...base,...patch})}}]})});
-      assert.equal(res.status,422); assert.doesNotMatch(await res.clone().text(),/秘密|08:00|180ml|电话/); return res;
-    }}),err=>{assert.match(err.message,expected);assert.match(err.message,/原稿保留/);return true}):generateCuratedNarrativeDiary(facts,{config,confirm:()=>true,fetcher:async(url,init)=>{
-      const res=await handler(request(config.token,origin,JSON.parse(init.body)),env,{fetcher:async()=>Response.json({choices:[{finish_reason:patch==='length'?'length':'stop',message:{content:typeof patch==='string'?patch:JSON.stringify({...base,...patch})}}]})});
-      assert.equal(res.status,200); const body=await res.clone().json(); assert.doesNotMatch(JSON.stringify(body),/秘密|08:00|180ml|电话/); return res;
-    }}));
-    if(!isStructural)assert.equal(result.curated.narrative.morning,'');
+    await assert.rejects(generateCuratedNarrativeDiary(facts,{config,confirm:()=>true,fetcher:async(url,init)=>{
+      const res=await handler(request(config.token,origin,JSON.parse(init.body)),env,{fetcher:async()=>Response.json({
+        choices:[{finish_reason:patch==='length'?'length':'stop',message:{content:typeof patch==='string'?patch:JSON.stringify({...base,...patch})}}]
+      })});
+      assert.equal(res.status,422);
+      assert.doesNotMatch(await res.clone().text(),/秘密|08:00|180ml|电话/);
+      return res;
+    }}),err=>{assert.match(err.message,expected);assert.match(err.message,/原稿保留/);return true});
   }
-  for(const checkDetail of [undefined,{field:'__proto__',reason:'秘密'},{field:'ending',reason:'constructor'}]){
-    await assert.rejects(generateCuratedNarrativeDiary(facts,{config,confirm:()=>true,fetcher:async()=>Response.json({error:'narrative_check',checkDetail},{status:422})}),/未提供具体原因/);
+  for(const checkDetail of [undefined,{field:'__proto__',reason:'秘密'}, {field:'ending',reason:'constructor'}]){
+    await assert.rejects(generateCuratedNarrativeDiary(facts,{config,confirm:()=>true,fetcher:async()=>
+      Response.json({error:'narrative_check',checkDetail},{status:422})}),/未提供具体原因/);
   }
 });
 test('AI confirmation cancelled means zero outbound traffic and no draft',async()=>{
@@ -689,4 +692,17 @@ test('real worker through client to session surfaces concrete time, order, quest
   const sceneSt=await runCase('08:00喝奶180ml。12:00小米粥，80g。坐上餐椅。');
   assert.match(sceneSt.error,/草稿含未记录的场景/);
   assert.match(sceneSt.error,/餐椅/);
+});
+
+test('worker fills missing ending for mainId none when all slots are non-empty strings', async () => {
+  const {payload}=buildCuratedNarrativeRequest(facts,{style:'parent'});
+  const obj={mainId:'none',title:'',opening:'',morning:'我真开心。',midday:'我想记住这一刻。',evening:'晚安。'};
+  const send=patch=>handler(request(config.token,origin,payload),env,{fetcher:async()=>Response.json({choices:[{finish_reason:'stop',message:{content:JSON.stringify({...obj,...patch})}}]})});
+  const res = await send({});
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).ending, '');
+  const missingSlotRes = await send({midday:undefined});
+  assert.equal(missingSlotRes.status, 422);
+  const nullEndingRes = await send({ending:null});
+  assert.equal(nullEndingRes.status, 422);
 });

@@ -1,11 +1,11 @@
-const CACHE_NAME='baby-growth-v1-20260720-r63-home';
+const CACHE_NAME='baby-growth-v1-20260720-r68';
 const APP_SHELL=[
   "./","./index.html","./manifest.webmanifest","./assets/styles/app.css","./assets/icons/icon.svg","./assets/icons/today-care.svg","./assets/icons/icon-192.svg","./assets/icons/icon-512.svg","./data/recipes.js","./data/recipes-base.js","./data/stage4-recipes-v2.js","./data/stage4-recipes-v2-rows.js","./data/curated-stage5-asian.js","./data/curated-stage5-breakfast.js","./data/curated-stage5-main.js",
   "./src/app.js","./src/db.js","./src/store.js","./src/router.js","./src/core/id.js","./src/core/dates.js","./src/core/schema.js",
   "./src/features/schedule/template.js","./src/features/schedule/engine.js","./src/features/schedule/select-current.js","./src/features/schedule/sleep-anchor.js",
   "./src/features/meals/planner.js","./src/features/meals/preferences.js","./src/features/meals/presentation.js","./src/features/meals/actual-meal.js","./src/features/meals/recipe-details.js","./src/features/meals/shopping.js","./src/features/meals/week-menu.js","./src/features/meals/menu-browser.js",
   "./src/features/records/records.js","./src/features/records/sleep.js","./src/features/records/new-food.js",
-  "./src/features/moments/repository.js","./src/features/moments/ai-client.js","./src/features/moments/image-policy.js","./src/features/backup/media-backup.js","./src/ui/moments.js","./src/features/diary/facts.js","./src/features/diary/writer.js","./src/features/diary/curated.js","./src/features/diary/ai-client.js","./src/features/diary/repository.js",
+  "./src/features/moments/repository.js","./src/features/moments/ai-client.js","./src/features/moments/image-policy.js","./src/features/backup/media-backup.js","./src/ui/moments.js","./src/features/diary/facts.js","./src/features/diary/writer.js","./src/features/diary/curated.js","./src/features/diary/prose-guard.js","./src/features/diary/ai-client.js","./src/features/diary/repository.js",
   "./src/features/growth/timeline.js","./src/features/growth/chart.js","./src/features/growth/daily-trends.js","./src/features/growth/latest-summary.js","./src/features/growth/edit.js","./src/features/growth/clock-comparison.js","./src/features/appearance/appearance.js","./src/features/backup/backup.js","./src/features/backup/validate.js","./src/features/migration/v2.js","./src/features/notifications/notifications.js",
   "./src/ui/render.js","./src/ui/today.js","./src/ui/meals.js","./src/ui/records.js","./src/ui/growth.js","./src/ui/diary.js","./src/ui/daily-trends.js","./src/ui/clock-comparison.js","./src/ui/settings.js","./src/ui/onboarding.js","./src/ui/feedback.js","./src/ui/dialogs.js"
 ];
