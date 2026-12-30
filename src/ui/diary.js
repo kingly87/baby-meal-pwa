@@ -1,6 +1,6 @@
 import{localDateKey}from'../core/dates.js';
 import{buildDiaryFacts}from'../features/diary/facts.js';
-import{generateCuratedDiaryDraft,buildDiaryRecordCard,combineCuratedBody}from'../features/diary/curated.js';
+import{generateCuratedDiaryDraft,buildDiaryRecordCard,combineCuratedBody,curatedDraftOrigin}from'../features/diary/curated.js';
 import{generateCuratedNarrativeDiary,readAiConfig,saveAiConfig}from'../features/diary/ai-client.js';
 import{getDiary,listDiaries,saveDiary}from'../features/diary/repository.js';
 import{esc}from'./render.js';
@@ -184,18 +184,21 @@ function recordCardHtml(facts){
 export function diaryView(state,{today=localDateKey()}={}){
   const editable=state.loaded&&!state.busy,locked=editable?'':' disabled',busy=state.busy?' disabled':'';
   const hasStory=Boolean(state.title.trim()||state.body.trim()),editing=state.editing===true,isCurated=Boolean(state.curated);
+  const origin=hasStory?curatedDraftOrigin(state.curated):'empty';
   const canSave=editable&&Boolean(state.title.trim()&&state.body.trim());
   const showSave=editing||state.dirty;
   const age=diaryAge(state.birthday,state.date);
   const savedText=state.dirty?'未保存的草稿':state.saved?'已保存':'';
-  const firstAction=!hasStory&&!editing?`<button id="diary-generate" type="button" class="button diary-main"${locked}>本地模板</button><button id="diary-edit" class="button diary-outline" type="button"${locked}>自己写</button>`:'';
+  const firstAction=!hasStory&&!editing?`<button id="diary-generate" type="button" class="button diary-outline"${locked}>整理今日事实</button><button id="diary-edit" class="button diary-outline" type="button"${locked}>自己写</button>`:'';
+  const originBanner=!editing&&origin==='local'?`<p class="diary-origin-banner" data-diary-origin="local">本地事实整理（非 AI 成稿）· 仅按当天真实记录整理，未自动生成套话感想。</p>`:origin==='ai'&&!editing?`<p class="diary-origin-banner" data-diary-origin="ai">AI 辅助润色 · 事实句已按当天记录锁定，感想可自由修改。</p>`:'';
+  const reflectionHint=!editing&&isCurated&&!String(state.curated?.reflection||'').trim()?`<p class="diary-reflection-hint">感想留空：点击「编辑感想」写下你此刻的真实感受。</p>`:'';
   const story=editing
     ?(isCurated
       ?`<div class="diary-editor"><div class="diary-locked-preview"><p class="diary-locked-note">标题与以下事实句已由当天记录自动锁定，不可篡改；仅感想可编辑或清空。</p><h3>${esc(state.title)}</h3><div class="diary-story-body">${esc(state.curated.lockedBody)}</div></div><label for="diary-reflection">感想（可编辑或清空）</label><textarea id="diary-reflection" rows="4" maxlength="300" placeholder="写下此刻的感受、愿望，或留空…"${locked}>${esc(state.curated.reflection)}</textarea><button id="diary-reflection-clear" type="button" class="button diary-outline"${locked}>清空感想</button></div>`
       :`<div class="diary-editor"><label for="diary-entry-title">标题</label><input id="diary-entry-title" type="text" value="${esc(state.title)}" placeholder="给今天起一个名字"${locked}><label for="diary-body">正文</label><textarea id="diary-body" rows="8" placeholder="写下值得记住的小事…"${locked}>${esc(state.body)}</textarea></div>`)
-    :hasStory?`<header class="diary-story-cover"><h3 id="diary-story-title" class="diary-story-title" tabindex="-1">${esc(state.title||'无标题')}</h3></header><div id="diary-story-body" class="diary-story-body">${esc(state.body)}</div>`
+    :hasStory?`${originBanner}<header class="diary-story-cover"><h3 id="diary-story-title" class="diary-story-title" tabindex="-1">${esc(state.title||'无标题')}</h3></header><div id="diary-story-body" class="diary-story-body">${esc(state.body)}</div>${reflectionHint}`
     :`<div class="diary-blank"><span class="diary-blank-mark" aria-hidden="true">✳</span><h3>每一天，都值得记下</h3><p>把日常里的小事，写成属于这一天的回忆。</p></div>`;
-  const moreGenerate=hasStory||editing?`<button id="diary-generate" type="button" class="button diary-outline"${locked}>重新生成本地草稿</button>`:'';
+  const moreGenerate=hasStory||editing?`<button id="diary-generate" type="button" class="button diary-outline"${locked}>重新整理本地事实</button>`:'';
   const editAction=hasStory&&!editing?`<button id="diary-edit" type="button" class="button diary-outline"${locked}>${isCurated?'编辑感想':'编辑日记'}</button>`:editing?`<button id="diary-preview" type="button" class="button diary-outline"${locked}>预览日记</button>`:'';
   const dataCard=isCurated&&state.facts?recordCardHtml(state.facts):'';
   return `<div class="diary-heading"><div><p class="eyebrow">平凡日子里的小小回忆</p><h2 id="diary-title">成长日记</h2></div><span class="diary-heading-mark" aria-hidden="true">✦</span></div>

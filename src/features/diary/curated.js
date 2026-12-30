@@ -684,6 +684,10 @@ function composePeriodSentence(bucket, items, verifiedComparisons, style, name, 
   let mentionedNap = false;
   let mentionedMilk = false;
   let mentionedWater = false;
+  const hasCoreEvents = !historical && !snapshot && items.some(event =>
+    event.kind === 'moment' || event.kind === 'mealMoment' || event.kind === 'meal' ||
+    event.kind === 'sleepEnd' || (event.kind === 'milk' && event.amount > 0)
+  );
 
   for (const event of items) {
     const period = timeWord(event.time);
@@ -722,10 +726,12 @@ function composePeriodSentence(bucket, items, verifiedComparisons, style, name, 
         mentionedMilk = true;
       } else if (!mentionedMilk) {
         mentionedMilk = true;
+        if (event.amount === 0 && hasCoreEvents) continue;
         if (event.amount === 0) clauses.push(`${milkWhen}留了一笔奶量记录`);
         else clauses.push(`${milkWhen}喝了奶`);
       }
     } else if (event.kind === 'water') {
+      if (hasCoreEvents) continue;
       if (!mentionedWater && event.amount > 0) {
         mentionedWater = true;
         clauses.push('喝了点水');
@@ -753,6 +759,7 @@ function composePeriodSentence(bucket, items, verifiedComparisons, style, name, 
         clauses.push(`餐食随记写着「${clean(event.note).replace(/[。！？]+$/u, '')}」`);
       }
     } else if (event.kind === 'task') {
+      if (hasCoreEvents) continue;
       clauses.push(`${historical ? prefix : period}作息表里勾了${event.taskName}`);
     }
   }
@@ -910,6 +917,11 @@ export function combineCuratedBody(lockedBody, reflection = '') {
   return extra ? `${locked}\n\n${extra}` : locked;
 }
 
+export function curatedDraftOrigin(curated) {
+  if (!curated || typeof curated !== 'object') return 'manual';
+  return curated.mode === 'ai' ? 'ai' : 'local';
+}
+
 export function generateCuratedDiaryDraft(facts, options = {}) {
   return renderDraft(facts, options, false);
 }
@@ -937,6 +949,9 @@ function renderDraft(facts, { style = 'parent', mainId, reflectionId, mode = 'lo
   const flags = buildContextFlags(events, verifiedComparisons, chosenMain);
   const allowedReflections = eligibleReflections(flags);
   let chosenReflectionId = reflectionId === undefined ? defaultReflectionId(flags) : reflectionId;
+  if (!snapshot && !r66 && !r67 && reflectionId === undefined && mode !== 'ai') {
+    chosenReflectionId = null;
+  }
   if (
     !snapshot &&
     !r66 &&

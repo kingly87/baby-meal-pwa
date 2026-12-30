@@ -502,6 +502,9 @@ button:disabled,.button:disabled{opacity:1;cursor:not-allowed;color:var(--muted)
 .moment-form [hidden]{display:none!important}
 
 /* Curated diary locked-fact preview and collapsed data card. */
+.diary-origin-banner{margin:0 0 10px;padding:8px 11px;border-radius:10px;border:1px solid var(--ui-line);background:var(--ui-soft);color:var(--muted);font-size:.78rem;line-height:1.5;overflow-wrap:anywhere}
+.diary-origin-banner[data-diary-origin=ai]{color:var(--accent)}
+.diary-reflection-hint{margin:14px 0 0;padding:10px 12px;border-radius:10px;border:1px dashed var(--ui-line);color:var(--muted);font-size:.82rem;line-height:1.55}
 .diary-locked-preview{padding:12px;border-radius:12px;background:var(--ui-soft);border:1px solid var(--ui-line);display:grid;gap:6px;margin-bottom:10px}
 .diary-locked-preview h3{margin:0;font-size:1.05rem;color:var(--ink)}
 .diary-locked-preview .diary-story-body{padding:4px 0 0;font-size:.94rem}
