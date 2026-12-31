@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handler } from '../server/diary/worker.js';
-import { generateFamilyDiary } from '../src/features/diary/ai-client.js';
+import { generateFamilyDiary, buildFamilyPayload } from '../src/features/diary/ai-client.js';
 import { validateFamilyStory, resolveFamilyStory } from '../src/features/diary/family.js';
 import { APP_VERSION } from '../src/version.js';
 
@@ -160,7 +160,7 @@ test('resolveFamilyStory prefers body diagnostic when title fallback still fails
   );
 });
 
-test('real handler + client reports whole-story diagnostic when missing main content (never material index as paragraph)', async () => {
+test('real handler + client auto-recovers when second of two main lines is omitted', async () => {
   const facts = makeFacts([
     { occurredAt: '2026-12-28T09:00:00+08:00', text: '上午宝宝把红积木摆在桌子上' },
     { occurredAt: '2026-12-28T15:00:00+08:00', text: '下午宝宝在客厅翻看绘本' }
@@ -170,15 +170,225 @@ test('real handler + client reports whole-story diagnostic when missing main con
     title: '上午摆积木',
     body: '上午宝宝把红积木摆在桌子上。'
   };
+  const draft = await generateFamilyDiary(facts, {
+    style: 'parent',
+    confirm: () => true,
+    config: { endpoint: ENDPOINT, token: TOKEN },
+    fetcher: makeClientFetcher(env, modelStory)
+  });
+  assert.deepEqual(draft, {
+    title: '上午摆积木',
+    body: '上午宝宝把红积木摆在桌子上。\n下午宝宝在客厅翻看绘本',
+    style: 'parent',
+    origin: 'family-ai'
+  });
+});
+
+test('real handler + client locates omitted main line with background first without leaking text', async () => {
+  const facts = {
+    babyId: 'b1',
+    date: '2026-12-28',
+    babyName: '小梨',
+    entries: [
+      {
+        kind: 'milk',
+        id: 'milk:1',
+        occurredAt: '2026-12-28T07:30:00+08:00',
+        label: '喝奶',
+        detail: '120 ml',
+        amount: 120,
+        private: false
+      },
+      {
+        kind: 'moment',
+        id: 'moments:1',
+        occurredAt: '2026-12-28T09:00:00+08:00',
+        label: '生活随记',
+        detail: '上午宝宝把红积木摆在桌子上',
+        private: false
+      },
+      {
+        kind: 'moment',
+        id: 'moments:2',
+        occurredAt: '2026-12-28T15:00:00+08:00',
+        label: '生活随记',
+        detail: '下午宝宝在客厅翻看绘本',
+        private: false
+      }
+    ]
+  };
+  facts.storyContext = { version: 1, events: facts.entries, comparisons: [] };
+  const env = makeEnv();
+  const modelStory = {
+    title: '早上喝奶',
+    body: '早上喝了120ml奶。'
+  };
+  const payload = buildFamilyPayload(facts, { style: 'parent' });
+  assert.equal(payload.materials[0].background, true);
+  assert.equal(payload.materials[1].background, undefined);
+
+  const rawRes = await makeClientFetcher(env, modelStory)(ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` },
+    body: JSON.stringify(payload)
+  });
+  assert.equal(rawRes.status, 422);
+  const rawJson = await rawRes.json();
+  assert.deepEqual(rawJson, {
+    error: 'story_check',
+    diagnostic: { code: 'missing_main_content', scope: 'whole', mainIndex: 1 }
+  });
+  assert.ok(!JSON.stringify(rawJson).includes('红积木'));
+  assert.ok(!JSON.stringify(rawJson).includes('绘本'));
+
+  let confirmPrompt = '';
   await assert.rejects(
     () => generateFamilyDiary(facts, {
       style: 'parent',
-      confirm: () => true,
+      confirm: msg => { confirmPrompt = msg; return true; },
       config: { endpoint: ENDPOINT, token: TOKEN },
       fetcher: makeClientFetcher(env, modelStory)
     }),
     err => {
-      assert.equal(err.message, 'AI 草稿全文 · 遗漏了主线记录内容（missing_main_content）。原稿保留。');
+      assert.equal(
+        err.message,
+        'AI 草稿全文 · 遗漏了主线记录内容（missing_main_content），遗漏第 1 条主线（上午：上午宝宝把红积木摆在桌子上）。原稿保留。'
+      );
+      return true;
+    }
+  );
+  assert.ok(confirmPrompt.includes('1. [背景] 早上：喝了120ml奶'));
+  assert.ok(confirmPrompt.includes('2. [第 1 条主线] 上午：上午宝宝把红积木摆在桌子上'));
+  assert.ok(confirmPrompt.includes('3. [第 2 条主线] 下午：下午宝宝在客厅翻看绘本'));
+});
+
+test('client rejects out-of-bounds or invalid mainIndex diagnostics safely', async () => {
+  const facts = {
+    babyId: 'b1',
+    date: '2026-12-28',
+    babyName: '小梨',
+    entries: [
+      {
+        kind: 'milk',
+        id: 'milk:1',
+        occurredAt: '2026-12-28T07:30:00+08:00',
+        label: '喝奶',
+        detail: '120 ml',
+        amount: 120,
+        private: false
+      },
+      {
+        kind: 'moment',
+        id: 'moments:1',
+        occurredAt: '2026-12-28T09:00:00+08:00',
+        label: '生活随记',
+        detail: '上午宝宝把红积木摆在桌子上',
+        private: false
+      }
+    ]
+  };
+  facts.storyContext = { version: 1, events: facts.entries, comparisons: [] };
+  const badMainIndexResponses = [
+    { error: 'story_check', diagnostic: { code: 'missing_main_content', scope: 'whole', mainIndex: 0 } },
+    { error: 'story_check', diagnostic: { code: 'missing_main_content', scope: 'whole', mainIndex: 2 } },
+    { error: 'story_check', diagnostic: { code: 'missing_main_content', scope: 'whole', mainIndex: 11 } },
+    { error: 'story_check', diagnostic: { code: 'missing_main_content', scope: 'whole', mainIndex: -1 } },
+    { error: 'story_check', diagnostic: { code: 'missing_main_content', scope: 'whole', mainIndex: '1' } },
+    { error: 'story_check', diagnostic: { code: 'extra_number', scope: 'whole', mainIndex: 1 } }
+  ];
+  for (const body of badMainIndexResponses) {
+    await assert.rejects(
+      () => generateFamilyDiary(facts, {
+        style: 'parent',
+        confirm: () => true,
+        config: { endpoint: ENDPOINT, token: TOKEN },
+        fetcher: async () => new Response(JSON.stringify(body), {
+          status: 422,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      }),
+      err => {
+        assert.equal(err.message, 'AI 生成内容未通过事实校验，原稿保留。');
+        assert.ok(!err.message.includes('主线'));
+        return true;
+      }
+    );
+  }
+});
+
+test('reasonable paraphrases (拍手→拍了拍小手, 挥手→挥了挥小手) do not trigger missing-line recovery', () => {
+  const payload = {
+    protocol: 'family-v1',
+    style: 'parent',
+    materials: [
+      { id: 'e1', period: '上午', text: '上午你拍手。' },
+      { id: 'e2', period: '下午', text: '下午你挥手。' }
+    ]
+  };
+  const story = {
+    title: '拍手和挥手',
+    body: '上午你拍了拍小手。\n下午你挥了挥小手。'
+  };
+  const resolved = resolveFamilyStory(payload, story);
+  assert.deepEqual(resolved, story);
+});
+
+test('multi-line head, middle, and tail omissions recover missing line while preserving original paragraphs and order', () => {
+  const payload = {
+    protocol: 'family-v1',
+    style: 'parent',
+    materials: [
+      { id: 'e1', period: '上午', text: '上午宝宝把红积木摆在桌子上。' },
+      { id: 'e2', period: '中午', text: '中午宝宝在餐椅吃南瓜泥。' },
+      { id: 'e3', period: '下午', text: '下午宝宝在客厅翻看绘本。' }
+    ]
+  };
+
+  const headMissing = resolveFamilyStory(payload, {
+    title: '今日小记',
+    body: '中午你在餐椅吃南瓜泥。\n下午你在客厅翻看绘本。'
+  });
+  assert.equal(
+    headMissing.body,
+    '上午宝宝把红积木摆在桌子上。\n中午你在餐椅吃南瓜泥。\n下午你在客厅翻看绘本。'
+  );
+
+  const middleMissing = resolveFamilyStory(payload, {
+    title: '今日小记',
+    body: '上午你把红积木摆在桌子上。\n下午你在客厅翻看绘本。'
+  });
+  assert.equal(
+    middleMissing.body,
+    '上午你把红积木摆在桌子上。\n中午宝宝在餐椅吃南瓜泥。\n下午你在客厅翻看绘本。'
+  );
+
+  const tailMissing = resolveFamilyStory(payload, {
+    title: '今日小记',
+    body: '上午你把红积木摆在桌子上。\n中午你在餐椅吃南瓜泥。'
+  });
+  assert.equal(
+    tailMissing.body,
+    '上午你把红积木摆在桌子上。\n中午你在餐椅吃南瓜泥。\n下午宝宝在客厅翻看绘本。'
+  );
+});
+
+test('factual conflict in kept paragraph is never bypassed during missing-line recovery', () => {
+  const payload = {
+    protocol: 'family-v1',
+    style: 'parent',
+    materials: [
+      { id: 'e1', period: '上午', text: '上午宝宝把红积木摆在桌子上。' },
+      { id: 'e2', period: '下午', text: '下午宝宝在客厅翻看绘本。' }
+    ]
+  };
+  assert.throws(
+    () => resolveFamilyStory(payload, {
+      title: '上午摆积木',
+      body: '上午外婆陪宝宝把红积木摆在桌子上，还喝了200ml奶。'
+    }),
+    err => {
+      assert.ok(err.diagnostic);
+      assert.notEqual(err.diagnostic.code, 'missing_main_content');
       return true;
     }
   );

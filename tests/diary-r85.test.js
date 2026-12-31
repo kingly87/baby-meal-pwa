@@ -93,7 +93,7 @@ test('R85 主线人称与否定程度微调、背景早奶顺序及可省略', a
   });
   assert.equal(withBg.body, '早上喝完180ml奶后，你今天学会了系鞋带，虽然还不太熟练。');
   const bgIdx = confirmPreview.indexOf('1. [背景] 早上：喝了180ml奶');
-  const mainIdx = confirmPreview.indexOf('2. [主线] 上午：我今天学会了系鞋带，虽然还不熟练。');
+  const mainIdx = confirmPreview.indexOf('2. [第 1 条主线] 上午：我今天学会了系鞋带，虽然还不熟练。');
   assert.ok(bgIdx >= 0 && mainIdx > bgIdx, '确认预览应按顺序标注背景奶量与主线');
   assert.equal(upstreamPayload.materials.length, 2);
   assert.deepEqual(upstreamPayload.materials[0], { id: 'e1', period: '早上', text: '喝了180ml奶', background: true });

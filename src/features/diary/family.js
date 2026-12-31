@@ -79,6 +79,7 @@ export const FAMILY_DIAGNOSTIC_LABELS = Object.freeze({
 
 const DIAGNOSTIC_SCOPES = new Set(['title', 'paragraph', 'whole']);
 const MAX_DIAGNOSTIC_PARAGRAPH = 50;
+const MAX_DIAGNOSTIC_MAIN_INDEX = 10;
 
 export function sanitizeFamilyDiagnostic(diag) {
   if (!isPlainObject(diag)) return null;
@@ -90,15 +91,25 @@ export function sanitizeFamilyDiagnostic(diag) {
     if (!Number.isSafeInteger(diag.paragraph) || diag.paragraph < 1 || diag.paragraph > MAX_DIAGNOSTIC_PARAGRAPH) return null;
     return { code: diag.code, scope: 'paragraph', paragraph: diag.paragraph };
   }
+  if (diag.scope === 'whole' && diag.code === 'missing_main_content' && Object.prototype.hasOwnProperty.call(diag, 'mainIndex')) {
+    if (keys.length !== 3) return null;
+    if (!Number.isSafeInteger(diag.mainIndex) || diag.mainIndex < 1 || diag.mainIndex > MAX_DIAGNOSTIC_MAIN_INDEX) return null;
+    return { code: diag.code, scope: 'whole', mainIndex: diag.mainIndex };
+  }
   if (keys.length !== 2) return null;
   return { code: diag.code, scope: diag.scope };
 }
 
-function failDiag(msg, code, scope = 'whole', paragraph) {
+function failDiag(msg, code, scope = 'whole', detail) {
   const err = new Error(msg);
-  const raw = scope === 'paragraph' && Number.isSafeInteger(paragraph) && paragraph >= 1
-    ? { code, scope: 'paragraph', paragraph }
-    : { code, scope: scope === 'title' ? 'title' : 'whole' };
+  let raw;
+  if (scope === 'paragraph' && Number.isSafeInteger(detail) && detail >= 1) {
+    raw = { code, scope: 'paragraph', paragraph: detail };
+  } else if (scope === 'whole' && code === 'missing_main_content' && isPlainObject(detail) && Number.isSafeInteger(detail.mainIndex) && detail.mainIndex >= 1) {
+    raw = { code, scope: 'whole', mainIndex: detail.mainIndex };
+  } else {
+    raw = { code, scope: scope === 'title' ? 'title' : 'whole' };
+  }
   const clean = sanitizeFamilyDiagnostic(raw);
   if (clean) err.diagnostic = clean;
   throw err;
@@ -433,31 +444,45 @@ export function validateFamilyStory(payload, story) {
   checkOpp(titlePlainCheck, 'title');
   for (const span of bodySpans) checkOpp(stripQuotes(span.text), 'paragraph', span.paraNo);
 
+  // 4. 家庭角色校验（先于主线覆盖校验，避免额外角色被 missing_main_content 抢先）
+  for (const role of ROLES) {
+    if (titlePlainCheck.includes(role) && !srcFull.includes(role)) {
+      failDiag('故事包含来源未出现的家庭角色', 'extra_role', 'title');
+    }
+    for (const span of bodySpans) {
+      if (stripQuotes(span.text).includes(role) && !srcFull.includes(role)) {
+        failDiag('故事包含来源未出现的家庭角色', 'extra_role', 'paragraph', span.paraNo);
+      }
+    }
+  }
+
   const mainMaterials = payload.materials.filter(m => m.background !== true);
   if (!mainMaterials.length) failDiag('缺少主线素材', 'missing_main_content', 'whole');
   if (mainMaterials.length >= 1) {
-    const normBody = normOrderText(body);
+    const bodyEvents = extractLocatedEvents(body, payload.style, bodySpans);
+    const bodySpatial = extractSpatialRelations(body);
     const toks = mainMaterials.map(m => orderBigrams(m.text));
+    const matchState = { usedEvents: new Set(), nextNormIdx: 0 };
     let lastPos = -1;
     for (let i = 0; i < mainMaterials.length; i++) {
       const uniqRaw = mainMaterials.length > 1 ? [...toks[i]].filter(t => toks.every((s, j) => j === i || !s.has(t))) : [...toks[i]];
       const uniq = uniqRaw.length ? uniqRaw : [...toks[i]];
-      const hit = uniq.map(t => normBody.indexOf(t)).filter(p => p >= 0).sort((a, b) => a - b)[0];
-      if (uniq.length && hit === undefined) failDiag(mainMaterials.length > 1 ? `缺少第${i + 1}段独有内容` : '正文缺少主线内容', 'missing_main_content', 'whole');
-      if (mainMaterials.length > 1 && hit !== undefined) {
-        if (hit < lastPos) failDiag('多片段内容顺序错乱', 'segment_order', 'whole');
+      const match = matchMainMaterialInBody(mainMaterials[i], body, payload.style, bodyEvents, bodySpatial, uniq, matchState);
+      if (!match.covered) {
+        checkEventRepetition(payload, body, bodySpans);
+        failDiag(mainMaterials.length > 1 ? `缺少第${i + 1}段主线内容` : '正文缺少主线内容', 'missing_main_content', 'whole', { mainIndex: i + 1 });
+      }
+      if (mainMaterials.length > 1 && match.pos !== undefined && match.pos >= 0) {
+        if (match.pos < lastPos) failDiag('多片段内容顺序错乱', 'segment_order', 'whole');
         const p = mainMaterials[i].period;
-        if (p && body.includes(p)) {
-          const rawHit = uniq.map(t => body.indexOf(t)).filter(pos => pos >= 0).sort((a, b) => a - b)[0];
-          if (rawHit !== undefined) {
-            const near = body.slice(Math.max(0, rawHit - 48), rawHit + 48);
-            if (!near.includes(p)) {
-              const pNo = paraAt(bodySpans, rawHit);
-              failDiag('时段与片段不就近', 'period_proximity', pNo ? 'paragraph' : 'whole', pNo);
-            }
+        if (p && p !== '当日' && body.includes(p)) {
+          const near = body.slice(Math.max(0, match.pos - 48), match.pos + 48);
+          if (!near.includes(p)) {
+            const pNo = paraAt(bodySpans, match.pos);
+            failDiag('时段与片段不就近', 'period_proximity', pNo ? 'paragraph' : 'whole', pNo);
           }
         }
-        lastPos = hit;
+        lastPos = match.pos;
       }
     }
   }
@@ -576,17 +601,7 @@ export function validateFamilyStory(payload, story) {
     }
   }
 
-  // 4. 家庭角色校验
-  for (const role of ROLES) {
-    if (titlePlainCheck.includes(role) && !srcFull.includes(role)) {
-      failDiag('故事包含来源未出现的家庭角色', 'extra_role', 'title');
-    }
-    for (const span of bodySpans) {
-      if (stripQuotes(span.text).includes(role) && !srcFull.includes(role)) {
-        failDiag('故事包含来源未出现的家庭角色', 'extra_role', 'paragraph', span.paraNo);
-      }
-    }
-  }
+  // 4. 家庭角色校验已前置至主线覆盖校验前
 
   // 5. 否定、第一次、因果与未记情绪校验
   const srcPlainNorm = normNegDegree(srcPlain);
@@ -761,6 +776,10 @@ export function resolveFamilyStory(payload, story) {
           try { return validateFamilyStory(payload, { title, body: repairedBody }); } catch {}
           try { return validateFamilyStory(payload, { title: safeTitle, body: repairedBody }); } catch {}
         }
+      }
+      if (preferredError?.diagnostic?.code === 'missing_main_content' || firstError?.diagnostic?.code === 'missing_main_content') {
+        const recovered = tryRecoverMissingMainMaterials(payload, mainMaterials, paras, title, safeTitle, makeSafeTitle);
+        if (recovered) return recovered;
       }
       throw preferredError;
     }
@@ -1157,4 +1176,242 @@ function verifyDirectObjects(payload, body, bodySpans) {
       }
     }
   }
+}
+
+
+// R87: mainline matching & safe missing-main-content recovery (zero lookbehind)
+const ACTION_REDUP_RE = new RegExp(`(${EVENT_VERB_PAT})(?:了|一|了一)?\\1`, 'g');
+
+function normActionText(text) {
+  return normOrderText(String(text || '').replace(ACTION_REDUP_RE, '$1'));
+}
+
+function sameEventObj(a, b) {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if (a === b || sameSpatialEntity(a, b)) return true;
+  const hasBigA = a.startsWith('大');
+  const hasSmallA = a.startsWith('小');
+  const hasBigB = b.startsWith('大');
+  const hasSmallB = b.startsWith('小');
+  if ((hasBigA && hasSmallB) || (hasSmallA && hasBigB)) return false;
+  const stripMod = s => s.replace(/^[小大](?=[\u4e00-\u9fa5])/, '');
+  const na = stripMod(a);
+  const nb = stripMod(b);
+  return Boolean(na && nb && (na === nb || sameSpatialEntity(na, nb)));
+}
+
+function eventsMatch(se, be) {
+  return se.actor === be.actor && se.verb === be.verb && se.target === be.target && sameEventObj(se.obj, be.obj);
+}
+
+function extractLocatedEvents(body, style, bodySpans) {
+  const spans = Array.isArray(bodySpans) && bodySpans.length ? bodySpans : getParagraphSpans(body);
+  const located = [];
+  const state = { events: [], lastActor: '宝宝' };
+  const sentRe = /[^。！？!?；;\n]+(?:[。！？!?；;\n]+|$)/g;
+  for (const span of spans) {
+    sentRe.lastIndex = 0;
+    let m;
+    while ((m = sentRe.exec(span.text))) {
+      const chunk = m[0];
+      if (!chunk.trim()) continue;
+      const evs = extractEventsFromText(chunk, style, true, state);
+      const pos = span.start + m.index;
+      for (const ev of evs) {
+        located.push({ ...ev, pos, paraNo: span.paraNo });
+      }
+    }
+  }
+  return located;
+}
+
+function findRawPos(body, tokens) {
+  let best = -1;
+  for (const t of tokens) {
+    if (!t) continue;
+    const idx = body.indexOf(t);
+    if (idx >= 0 && (best === -1 || idx < best)) best = idx;
+  }
+  return best;
+}
+
+function normFullCoverageText(text, style) {
+  let s = normNegDegree(String(text || ''));
+  s = s.replace(/你|小家伙|宝贝|孩子/g, '宝宝');
+  if (style === 'baby') s = s.replace(/我/g, '宝宝');
+  return s.replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
+}
+
+function matchMainMaterialInBody(material, body, style, bodyEvents, bodySpatial, uniqBigrams, matchState) {
+  const srcQuotes = extractQuotes(material.text);
+  if (srcQuotes.length > 0) {
+    const allQ = srcQuotes.every(q => body.includes(q.raw));
+    if (!allQ) {
+      return { covered: false, ambiguous: srcQuotes.some(q => body.includes(q.raw)) };
+    }
+  }
+
+  const srcQuants = extractQuants(material.text);
+  if (srcQuants.length > 0) {
+    const bodyQuants = new Set(extractQuants(body));
+    if (!srcQuants.every(q => bodyQuants.has(q))) {
+      return { covered: false, ambiguous: srcQuants.some(q => bodyQuants.has(q)) };
+    }
+  }
+
+  const srcSpatial = extractSpatialRelations(material.text);
+  if (srcSpatial.length > 0) {
+    const allSpatial = srcSpatial.every(sr =>
+      bodySpatial.some(br => sameSpatialEntity(sr.obj, br.obj) && sameSpatialEntity(sr.ref, br.ref) && sr.loc === br.loc)
+    );
+    if (!allSpatial) {
+      const partialSpatial = bodySpatial.some(br =>
+        srcSpatial.some(sr => sameSpatialEntity(sr.obj, br.obj) || sameSpatialEntity(sr.ref, br.ref))
+      );
+      return { covered: false, ambiguous: partialSpatial };
+    }
+  }
+
+  const srcNorm = normFullCoverageText(material.text, style);
+  const bodyNorm = normFullCoverageText(body, style);
+  if (srcNorm.length >= 8 || (srcNorm.length >= 4 && bodyNorm === srcNorm)) {
+    const startNorm = matchState ? matchState.nextNormIdx : 0;
+    const normIdx = bodyNorm.indexOf(srcNorm, startNorm);
+    if (normIdx >= 0) {
+      if (matchState) matchState.nextNormIdx = normIdx + srcNorm.length;
+      const rawPos = findRawPos(body, uniqBigrams);
+      return { covered: true, pos: rawPos >= 0 ? rawPos : normIdx };
+    }
+  }
+
+  const srcEvents = extractEventsFromText(material.text, style, false);
+  const normActionBody = normActionText(body);
+  if (srcEvents.length > 0) {
+    let minPos = -1;
+    let matchedCount = 0;
+    const localUsed = new Set();
+    for (const se of srcEvents) {
+      let hitIdx = -1;
+      for (let bi = 0; bi < bodyEvents.length; bi++) {
+        if ((matchState && matchState.usedEvents.has(bi)) || localUsed.has(bi)) continue;
+        if (eventsMatch(se, bodyEvents[bi])) {
+          hitIdx = bi;
+          break;
+        }
+      }
+      if (hitIdx >= 0) {
+        localUsed.add(hitIdx);
+        matchedCount++;
+        const hitPos = bodyEvents[hitIdx].pos;
+        if (minPos === -1 || hitPos < minPos) minPos = hitPos;
+      }
+    }
+    if (matchedCount === srcEvents.length) {
+      if (matchState) {
+        for (const bi of localUsed) matchState.usedEvents.add(bi);
+      }
+      return { covered: true, pos: minPos >= 0 ? minPos : findRawPos(body, uniqBigrams) };
+    }
+    const partialEvent = matchedCount > 0 || bodyEvents.some(be =>
+      srcEvents.some(se => se.verb === be.verb && (se.actor === be.actor || (se.obj && be.obj && sameEventObj(se.obj, be.obj))))
+    );
+    const hasUniq = uniqBigrams.some(t => normActionBody.includes(t));
+    return { covered: false, ambiguous: partialEvent || hasUniq };
+  }
+
+  if (srcSpatial.length > 0) {
+    const pos = findRawPos(body, [...srcSpatial.map(r => r.obj), ...uniqBigrams]);
+    return { covered: true, pos: pos >= 0 ? pos : 0 };
+  }
+  if (srcQuotes.length > 0) {
+    return { covered: true, pos: body.indexOf(srcQuotes[0].raw) };
+  }
+  if (!uniqBigrams.length) return { covered: true, pos: 0 };
+  const hitBigram = uniqBigrams.find(t => normActionBody.includes(t));
+  if (hitBigram) {
+    const rawPos = findRawPos(body, uniqBigrams);
+    return { covered: true, pos: rawPos >= 0 ? rawPos : normActionBody.indexOf(hitBigram) };
+  }
+  return { covered: false, ambiguous: false };
+}
+
+function tryRecoverMissingMainMaterials(payload, mainMaterials, paras, title, safeTitle, makeSafeTitle) {
+  if (mainMaterials.length < 2 || !paras.length) return null;
+  const bgMaterials = payload.materials.filter(m => m.background === true);
+  const toks = mainMaterials.map(m => orderBigrams(m.text));
+  const uniqList = mainMaterials.map((_, i) => {
+    const uniqRaw = [...toks[i]].filter(t => toks.every((s, j) => j === i || !s.has(t)));
+    return uniqRaw.length ? uniqRaw : [...toks[i]];
+  });
+
+  const ownerByMain = new Array(mainMaterials.length).fill(-1);
+  const paraCovers = [];
+  let lastMaxIdx = -1;
+
+  for (let pk = 0; pk < paras.length; pk++) {
+    const pText = paras[pk];
+    const pSpans = getParagraphSpans(pText);
+    const pEvents = extractLocatedEvents(pText, payload.style, pSpans);
+    const pSpatial = extractSpatialRelations(pText);
+    const pMatchState = { usedEvents: new Set(), nextNormIdx: 0 };
+    const coveredIndices = [];
+    for (let i = 0; i < mainMaterials.length; i++) {
+      const mRes = matchMainMaterialInBody(mainMaterials[i], pText, payload.style, pEvents, pSpatial, uniqList[i], pMatchState);
+      if (mRes.covered) coveredIndices.push(i);
+    }
+    if (!coveredIndices.length) return null;
+    for (let j = 1; j < coveredIndices.length; j++) {
+      if (coveredIndices[j] !== coveredIndices[j - 1] + 1) return null;
+    }
+    if (coveredIndices[0] <= lastMaxIdx) return null;
+    lastMaxIdx = coveredIndices[coveredIndices.length - 1];
+
+    const subMaterials = [
+      ...coveredIndices.map(i => mainMaterials[i]),
+      ...bgMaterials
+    ].map((item, idx) => ({ ...item, id: `e${idx + 1}` }));
+    try {
+      validateFamilyStory(
+        { ...payload, materials: subMaterials },
+        { title: makeSafeTitle(mainMaterials[coveredIndices[0]]), body: pText }
+      );
+    } catch {
+      return null;
+    }
+
+    for (const i of coveredIndices) ownerByMain[i] = pk;
+    paraCovers.push(coveredIndices);
+  }
+
+  const coveredCount = ownerByMain.filter(pk => pk >= 0).length;
+  if (coveredCount === 0 || coveredCount === mainMaterials.length) return null;
+
+  const fullBody = paras.join('\n');
+  const fullSpans = getParagraphSpans(fullBody);
+  const fullEvents = extractLocatedEvents(fullBody, payload.style, fullSpans);
+  const fullSpatial = extractSpatialRelations(fullBody);
+  for (let i = 0; i < mainMaterials.length; i++) {
+    if (ownerByMain[i] >= 0) continue;
+    const mRes = matchMainMaterialInBody(mainMaterials[i], fullBody, payload.style, fullEvents, fullSpatial, uniqList[i]);
+    if (mRes.covered || mRes.ambiguous) return null;
+  }
+
+  const repairedParts = [];
+  const emittedParas = new Set();
+  for (let i = 0; i < mainMaterials.length; i++) {
+    const pk = ownerByMain[i];
+    if (pk >= 0) {
+      if (!emittedParas.has(pk)) {
+        emittedParas.add(pk);
+        repairedParts.push(paras[pk]);
+      }
+    } else {
+      repairedParts.push(mainMaterials[i].text.trim());
+    }
+  }
+  const repairedBody = repairedParts.join('\n');
+  try { return validateFamilyStory(payload, { title, body: repairedBody }); } catch {}
+  try { return validateFamilyStory(payload, { title: safeTitle, body: repairedBody }); } catch {}
+  return null;
 }
