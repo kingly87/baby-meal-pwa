@@ -74,7 +74,10 @@ export const FAMILY_DIAGNOSTIC_LABELS = Object.freeze({
   direction_reversed: '互动主体方向与记录相反',
   spatial_reversed: '物体位置或方位与记录不符',
   repeated_event: '同一动作或事件重复次数超过记录',
-  object_mismatch: '动作涉及的物件与记录不符'
+  object_mismatch: '动作涉及的物件与记录不符',
+  missing_background_coverage: '缺少当日奶餐睡或早晚背景记录',
+  narrative_repetitive: '正文存在空泛重复或凑字表达',
+  narrative_semicolon_list: '正文呈流水账分号堆砌'
 });
 
 const DIAGNOSTIC_SCOPES = new Set(['title', 'paragraph', 'whole']);
@@ -568,7 +571,7 @@ export function safeMaterial(text, babyName) {
   return out;
 }
 
-export function validateFamilyStory(payload, story) {
+function validateFamilyStoryFacts(payload, story) {
   validateFamilyPayload(payload);
   if (!isPlainObject(story) || !hasExactKeys(story, ['title', 'body'])) {
     failDiag('故事结构仅允许包含title与body', 'invalid_structure', 'whole');
@@ -871,6 +874,14 @@ export function validateFamilyStory(payload, story) {
   return { title, body };
 }
 
+export function validateFamilyStory(payload, story) {
+  const verified = validateFamilyStoryFacts(payload, story);
+  const bodySpans = getParagraphSpans(verified.body);
+  validateNarrativeQuality(payload, verified.body, bodySpans);
+  validateBackgroundCoverage(payload, verified.body);
+  return verified;
+}
+
 function splitSentencesNoQuote(text) {
   const out = [];
   let cur = '';
@@ -895,7 +906,7 @@ function splitSentencesNoQuote(text) {
   return out;
 }
 
-export function resolveFamilyStory(payload, story) {
+function resolveFamilyStoryFacts(payload, story) {
   validateFamilyPayload(payload);
   if (!isPlainObject(story) || !hasExactKeys(story, ['title', 'body']) || typeof story.title !== 'string' || typeof story.body !== 'string') {
     const error = new Error('故事结构无效');
@@ -915,7 +926,7 @@ export function resolveFamilyStory(payload, story) {
     throw error;
   }
   try {
-    return validateFamilyStory(payload, { title, body });
+    return validateFamilyStoryFacts(payload, { title, body });
   } catch (firstError) {
     const mainMaterials = payload.materials.filter(item => item.background !== true);
     if (!mainMaterials.length) throw firstError;
@@ -923,7 +934,7 @@ export function resolveFamilyStory(payload, story) {
     const safeTitle = makeSafeTitle(mainMaterials[0]);
     let preferredError = firstError;
     try {
-      return validateFamilyStory(payload, { title: safeTitle, body });
+      return validateFamilyStoryFacts(payload, { title: safeTitle, body });
     } catch (safeTitleError) {
       if (firstError?.diagnostic?.scope === 'title' && safeTitleError?.diagnostic && safeTitleError.diagnostic.scope !== 'title') {
         preferredError = safeTitleError;
@@ -936,7 +947,7 @@ export function resolveFamilyStory(payload, story) {
         let keptCount = 0;
         const repaired = mainMaterials.map((item, idx) => {
           try {
-            validateFamilyStory({ ...payload, materials: [{ ...item, id: 'e1' }] }, { title: makeSafeTitle(item), body: paras[idx] });
+            validateFamilyStoryFacts({ ...payload, materials: [{ ...item, id: 'e1' }] }, { title: makeSafeTitle(item), body: paras[idx] });
             keptCount++;
             return paras[idx];
           } catch {
@@ -946,8 +957,8 @@ export function resolveFamilyStory(payload, story) {
         if (keptCount > 0) {
           const repairedBody = repaired.join('\n');
           if (repairedBody.trim() !== rawMainJoined) {
-            try { return validateFamilyStory(payload, { title, body: repairedBody }); } catch {}
-            try { return validateFamilyStory(payload, { title: safeTitle, body: repairedBody }); } catch {}
+            try { return validateFamilyStoryFacts(payload, { title, body: repairedBody }); } catch {}
+            try { return validateFamilyStoryFacts(payload, { title: safeTitle, body: repairedBody }); } catch {}
           }
         }
       }
@@ -971,11 +982,26 @@ export function resolveFamilyStory(payload, story) {
       });
       if (kept.length > 0 && kept.length < parts.length && mainMaterials.every(m => normOrderText(kept.join('')).includes(normOrderText(m.text)))) {
         const repairedBody = kept.join('');
-        try { return validateFamilyStory(payload, { title, body: repairedBody }); } catch {}
-        try { return validateFamilyStory(payload, { title: safeTitle, body: repairedBody }); } catch {}
+        try { return validateFamilyStoryFacts(payload, { title, body: repairedBody }); } catch {}
+        try { return validateFamilyStoryFacts(payload, { title: safeTitle, body: repairedBody }); } catch {}
       }
     }
     throw preferredError;
+  }
+}
+
+export function resolveFamilyStory(payload, story) {
+  const factResolved = resolveFamilyStoryFacts(payload, story);
+  try {
+    return validateFamilyStory(payload, factResolved);
+  } catch (err) {
+    if (err?.diagnostic?.code === 'missing_background_coverage') {
+      const enrichedBody = enrichMissingBackgrounds(payload, factResolved.body);
+      if (enrichedBody && enrichedBody !== factResolved.body) {
+        return validateFamilyStory(payload, { title: factResolved.title, body: enrichedBody });
+      }
+    }
+    throw err;
   }
 }
 
@@ -1564,7 +1590,7 @@ function tryRecoverMissingMainMaterials(payload, mainMaterials, paras, title, sa
       ...bgMaterials
     ].map((item, idx) => ({ ...item, id: `e${idx + 1}` }));
     try {
-      validateFamilyStory(
+      validateFamilyStoryFacts(
         { ...payload, materials: subMaterials },
         { title: makeSafeTitle(mainMaterials[coveredIndices[0]]), body: pText }
       );
@@ -1604,7 +1630,496 @@ function tryRecoverMissingMainMaterials(payload, mainMaterials, paras, title, sa
   }
   const repairedBody = repairedParts.join('\n');
   if (repairedBody.trim() === mainMaterials.map(m => m.text.trim()).join('\n')) return null;
-  try { return validateFamilyStory(payload, { title, body: repairedBody }); } catch {}
-  try { return validateFamilyStory(payload, { title: safeTitle, body: repairedBody }); } catch {}
+  try { return validateFamilyStoryFacts(payload, { title, body: repairedBody }); } catch {}
+  try { return validateFamilyStoryFacts(payload, { title: safeTitle, body: repairedBody }); } catch {}
   return null;
+}
+
+// R89: background completeness, narrative quality self-check & safe background enrichment (zero lookbehind)
+const BG_PLAN_RE = /(?:计划|待吃|预计|安排|准备吃|勾选)/;
+const BG_MILK_AMOUNT_RE = /喝了?\s*(\d+(?:\.\d+)?)\s*(?:ml|毫升)\s*奶/i;
+const BG_MILK_RE = /喝了?奶/g;
+const BG_MEAL_RE = /^(早餐|午餐|晚餐|加餐)?吃了(.+)/;
+const BG_SLEEP_RE = /(?:小睡|午睡|打盹|夜觉|夜睡|夜间睡|夜里睡|晚上睡|晚觉|睡醒|醒来|醒了|起床|入睡|睡着|睡下|睡了|开始睡|睡觉|睡眠)/;
+const BG_SLEEP_NAP_RE = /(?:小睡|午睡|打盹)/;
+const BG_SLEEP_NIGHT_RE = /(?:夜觉|夜睡|夜间睡|夜里睡|晚上睡|晚觉)/;
+const BG_SLEEP_WAKE_RE = /(?:睡醒|醒来|醒了|起床)/;
+const BG_SLEEP_START_RE = /(?:入睡|睡着|睡下|睡了|开始睡|开始夜间睡|开始小睡|开始午睡|睡觉|睡眠)/;
+
+function classifySleepText(text) {
+  const s = String(text || '');
+  const sleepType = BG_SLEEP_NAP_RE.test(s) ? 'nap' : (BG_SLEEP_NIGHT_RE.test(s) ? 'night' : '');
+  const sleepPhase = BG_SLEEP_WAKE_RE.test(s) ? 'wake' : (BG_SLEEP_START_RE.test(s) ? 'start' : '');
+  return { sleepType, sleepPhase };
+}
+
+function classifyBackgroundMaterial(item, index) {
+  if (!item || item.background !== true) return null;
+  const text = String(item.text || '').trim();
+  if (!text || BG_PLAN_RE.test(text)) return null;
+  if (scanQuotes(text, { strict: false }).length > 0) return null;
+
+  const milkAmountM = BG_MILK_AMOUNT_RE.exec(text);
+  if (milkAmountM || /喝了?奶/.test(text)) {
+    return { index, id: item.id, period: item.period || '当日', text, kind: 'milk', amount: milkAmountM ? milkAmountM[1] : null, slot: '', food: '', sleepType: '', sleepPhase: '' };
+  }
+  const mealM = BG_MEAL_RE.exec(text);
+  if (mealM) {
+    const slot = mealM[1] || '';
+    const food = mealM[2].replace(/[。！？!?；;，,]+$/g, '').trim();
+    return { index, id: item.id, period: item.period || '当日', text, kind: 'meal', amount: null, slot, food, sleepType: '', sleepPhase: '' };
+  }
+  if (BG_SLEEP_RE.test(text)) {
+    const { sleepType, sleepPhase } = classifySleepText(text);
+    return { index, id: item.id, period: item.period || '当日', text, kind: 'sleep', amount: null, slot: '', food: '', sleepType, sleepPhase };
+  }
+  return null;
+}
+
+function getQualifyingBackgrounds(payload) {
+  const list = [];
+  const materials = Array.isArray(payload?.materials) ? payload.materials : [];
+  for (let i = 0; i < materials.length; i++) {
+    const bg = classifyBackgroundMaterial(materials[i], i);
+    if (bg) list.push(bg);
+  }
+  return list;
+}
+
+function isRichBackgroundDay(bgItems) {
+  if (!Array.isArray(bgItems) || bgItems.length < 2) return false;
+  const periods = new Set();
+  const kinds = new Set();
+  for (const bg of bgItems) {
+    if (bg.period && bg.period !== '当日') periods.add(bg.period);
+    kinds.add(bg.kind);
+  }
+  if (periods.size < 2) return false;
+  if (kinds.size === 1 && kinds.has('milk')) return false;
+  return true;
+}
+
+function maskQuotesKeepOffsets(text) {
+  const s = String(text || '');
+  const quotes = scanQuotes(s, { strict: false });
+  if (!quotes.length) return s;
+  let out = '';
+  let last = 0;
+  for (const q of quotes) {
+    out += s.slice(last, q.index) + ' '.repeat(q.end - q.index);
+    last = q.end;
+  }
+  out += s.slice(last);
+  return out;
+}
+
+function buildSentencePeriodLookup(plainBody) {
+  const sentRe = /[^。！？!?；;\n]+(?:[。！？!?；;\n]+|$)/g;
+  const sents = [];
+  let m;
+  while ((m = sentRe.exec(plainBody))) {
+    const start = m.index;
+    const end = m.index + m[0].length;
+    const periods = extractPeriods(m[0]).map(p => ({ period: p.period, index: start + p.index }));
+    sents.push({ start, end, periods });
+  }
+  return pos => {
+    for (const s of sents) {
+      if (pos >= s.start && pos < s.end) {
+        let active = '';
+        for (const p of s.periods) {
+          if (p.index <= pos) active = p.period;
+          else break;
+        }
+        return active;
+      }
+    }
+    return '';
+  };
+}
+
+function findBackgroundCandidates(bg, plainBody, allBgItems) {
+  const cands = [];
+  if (bg.kind === 'milk') {
+    if (bg.amount) {
+      const re = new RegExp(`(^|[^\\d.])(${escapeRe(bg.amount)})(?![\\d.])\\s*(?:ml|毫升)`, 'gi');
+      let m;
+      while ((m = re.exec(plainBody))) {
+        const start = m.index + m[1].length;
+        cands.push({ start, end: m.index + m[0].length });
+      }
+      if (!cands.length) {
+        const milkCount = allBgItems.filter(x => x.kind === 'milk').length;
+        if (milkCount === 1) {
+          BG_MILK_RE.lastIndex = 0;
+          let gm;
+          while ((gm = BG_MILK_RE.exec(plainBody))) {
+            cands.push({ start: gm.index, end: gm.index + gm[0].length });
+          }
+        }
+      }
+      return cands;
+    }
+    BG_MILK_RE.lastIndex = 0;
+    let m;
+    while ((m = BG_MILK_RE.exec(plainBody))) {
+      cands.push({ start: m.index, end: m.index + m[0].length });
+    }
+    return cands;
+  }
+  if (bg.kind === 'meal') {
+    if (bg.food) {
+      let from = 0;
+      while (from < plainBody.length) {
+        const idx = plainBody.indexOf(bg.food, from);
+        if (idx === -1) break;
+        cands.push({ start: idx, end: idx + bg.food.length });
+        from = idx + bg.food.length;
+      }
+      return cands;
+    }
+    if (bg.slot) {
+      let from = 0;
+      while (from < plainBody.length) {
+        const idx = plainBody.indexOf(bg.slot, from);
+        if (idx === -1) break;
+        cands.push({ start: idx, end: idx + bg.slot.length });
+        from = idx + bg.slot.length;
+      }
+      return cands;
+    }
+    const re = /吃了|辅食|餐/g;
+    let m;
+    while ((m = re.exec(plainBody))) {
+      cands.push({ start: m.index, end: m.index + m[0].length });
+    }
+    return cands;
+  }
+  if (bg.kind === 'sleep') {
+    const clauseRe = /[^。！？!?；;\n，,]+/g;
+    let m;
+    while ((m = clauseRe.exec(plainBody))) {
+      const clause = m[0];
+      if (!BG_SLEEP_RE.test(clause)) continue;
+      const { sleepType: cType, sleepPhase: cPhase } = classifySleepText(clause);
+      if (bg.sleepType === 'nap' && cType === 'night') continue;
+      if (bg.sleepType === 'night' && cType === 'nap') continue;
+      if (bg.sleepPhase && cPhase !== bg.sleepPhase) continue;
+      cands.push({ start: m.index, end: m.index + clause.length });
+    }
+    return cands;
+  }
+  return cands;
+}
+
+function matchBackgroundsInBody(bgItems, body) {
+  const matched = new Map();
+  if (!Array.isArray(bgItems) || !bgItems.length || !body) return matched;
+  const plainBody = maskQuotesKeepOffsets(body);
+  const periodAt = buildSentencePeriodLookup(plainBody);
+  const usedSpans = [];
+  const lastPosByKind = new Map();
+
+  const overlapsUsed = (start, end) => usedSpans.some(u => start < u.end && end > u.start);
+
+  for (const bg of bgItems) {
+    const cands = findBackgroundCandidates(bg, plainBody, bgItems);
+    const minPos = lastPosByKind.has(bg.kind) ? lastPosByKind.get(bg.kind) : 0;
+    let chosen = null;
+    for (const c of cands) {
+      if (c.start < minPos) continue;
+      if (overlapsUsed(c.start, c.end)) continue;
+      const activePeriod = periodAt(c.start);
+      if (activePeriod && bg.period && bg.period !== '当日' && activePeriod !== bg.period) continue;
+      chosen = c;
+      break;
+    }
+    if (chosen) {
+      matched.set(bg.index, chosen);
+      usedSpans.push(chosen);
+      lastPosByKind.set(bg.kind, chosen.end);
+    }
+  }
+  return matched;
+}
+
+function validateBackgroundCoverage(payload, body) {
+  const bgItems = getQualifyingBackgrounds(payload);
+  if (!isRichBackgroundDay(bgItems)) return;
+  const matched = matchBackgroundsInBody(bgItems, body);
+
+  const kinds = new Set(bgItems.map(b => b.kind));
+  for (const kind of kinds) {
+    const ofKind = bgItems.filter(b => b.kind === kind);
+    if (!ofKind.some(b => matched.has(b.index))) {
+      failDiag('多背景丰富日缺少必要的奶餐睡背景记录', 'missing_background_coverage', 'whole');
+    }
+  }
+
+  const head = bgItems[0];
+  const tail = bgItems[bgItems.length - 1];
+  if (!matched.has(head.index) || !matched.has(tail.index)) {
+    failDiag('多背景丰富日缺少早晚时间头尾背景记录', 'missing_background_coverage', 'whole');
+  }
+
+  const mealBgs = bgItems.filter(b => b.kind === 'meal');
+  if (mealBgs.length === 2) {
+    if (!matched.has(mealBgs[0].index) || !matched.has(mealBgs[1].index)) {
+      failDiag('多背景丰富日两餐背景未完整保留', 'missing_background_coverage', 'whole');
+    }
+  }
+
+  const sleepBgs = bgItems.filter(b => b.kind === 'sleep');
+  for (const sbg of sleepBgs) {
+    if (!matched.has(sbg.index)) {
+      failDiag('多背景丰富日睡眠背景未完整保留', 'missing_background_coverage', 'whole');
+    }
+  }
+}
+
+function normClauseForRepeat(clause) {
+  let s = stripQuotes(String(clause || '')).trim();
+  s = s.replace(/^(?:凌晨|早上|早晨|清晨|上午|中午|午间|下午|午后|傍晚|黄昏|晚上|夜晚|夜里|深夜|半夜|今天|当日)+/, '');
+  s = s.replace(/^(?:又|再|还|也|都|就|才|然后|接着|后来|之后|随后)+/, '');
+  s = s.replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
+  return s;
+}
+
+function validateNarrativeQuality(payload, body, bodySpans) {
+  const spans = Array.isArray(bodySpans) && bodySpans.length ? bodySpans : getParagraphSpans(body);
+  const srcFull = (Array.isArray(payload?.materials) ? payload.materials : []).map(m => stripQuotes(String(m.text || ''))).join('\n');
+  const srcSemicolons = (srcFull.match(/[；;]/g) || []).length;
+
+  for (const span of spans) {
+    const plain = stripQuotes(span.text);
+    const semis = (plain.match(/[；;]/g) || []).length;
+    if (semis >= 2 && semis > srcSemicolons) {
+      failDiag('正文存在流水账式分号堆砌', 'narrative_semicolon_list', 'paragraph', span.paraNo);
+    }
+  }
+
+  const srcClauseCounts = new Map();
+  for (const raw of srcFull.split(/[。！？!?；;\n，,]+/)) {
+    const key = normClauseForRepeat(raw);
+    if (key.length >= 4) srcClauseCounts.set(key, (srcClauseCounts.get(key) || 0) + 1);
+  }
+
+  const bodyClauseCounts = new Map();
+  for (const span of spans) {
+    const plain = stripQuotes(span.text);
+    for (const raw of plain.split(/[。！？!?；;\n，,]+/)) {
+      const key = normClauseForRepeat(raw);
+      if (key.length < 4) continue;
+      const next = (bodyClauseCounts.get(key) || 0) + 1;
+      bodyClauseCounts.set(key, next);
+      const allowed = Math.max(1, srcClauseCounts.get(key) || 0);
+      if (next > allowed) {
+        failDiag('正文存在空泛重复或凑字表达', 'narrative_repetitive', 'paragraph', span.paraNo);
+      }
+    }
+  }
+}
+
+function formatBackgroundClause(bg, prevPeriod) {
+  const period = bg.period && bg.period !== '当日' ? bg.period : '';
+  let text = bg.text.replace(/[。！？!?；;，,]+$/g, '').trim();
+
+  if (bg.kind === 'meal' && period && /^(?:早餐|午餐|晚餐)/.test(text)) {
+    text = text.slice(2);
+  } else if (bg.kind === 'sleep') {
+    if (/^夜间睡眠醒/.test(text)) {
+      text = text.replace(/^夜间睡眠醒/, '睡醒');
+    } else if (/^开始夜间睡眠$/.test(text)) {
+      text = '睡下了';
+    } else if (/^开始(小睡|午睡)$/.test(text)) {
+      text = `${text.slice(2)}了`;
+    } else if (/^开始睡觉?$/.test(text)) {
+      text = '睡下了';
+    }
+  }
+
+  if (!period || period === prevPeriod || text.startsWith(period)) return text;
+  return `${period}${text}`;
+}
+
+function formatBackgroundParagraph(bgs) {
+  if (!bgs.length) return '';
+  const sentences = [];
+  let curParts = [];
+  let curPeriod = '';
+
+  for (const bg of bgs) {
+    const p = bg.period && bg.period !== '当日' ? bg.period : '';
+    const samePeriod = Boolean(p && p === curPeriod);
+    if (curParts.length > 0 && (!samePeriod || curParts.length >= 2)) {
+      sentences.push(`${curParts.join('，')}。`);
+      curParts = [];
+      curPeriod = '';
+    }
+    curParts.push(formatBackgroundClause(bg, curPeriod));
+    if (p) curPeriod = p;
+  }
+  if (curParts.length > 0) {
+    sentences.push(`${curParts.join('，')}。`);
+  }
+  return sentences.join('');
+}
+
+function splitBodySentencesWithOffsets(body) {
+  const out = [];
+  let start = 0;
+  let expectedClose = null;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (expectedClose === null) {
+      if (Object.prototype.hasOwnProperty.call(QUOTE_OPEN_TO_CLOSE, ch)) {
+        expectedClose = QUOTE_OPEN_TO_CLOSE[ch];
+      } else if (/[。！？!?；;\n]/.test(ch)) {
+        const end = i + 1;
+        const raw = body.slice(start, end);
+        if (raw.trim()) {
+          out.push({ start, end, text: raw.trim(), trailingNewline: ch === '\n' });
+        } else if (ch === '\n' && out.length > 0) {
+          out[out.length - 1].trailingNewline = true;
+        }
+        start = end;
+      }
+    } else if (ch === expectedClose) {
+      expectedClose = null;
+    }
+  }
+  if (start < body.length) {
+    const raw = body.slice(start);
+    if (raw.trim()) out.push({ start, end: body.length, text: raw.trim(), trailingNewline: false });
+  }
+  return out;
+}
+
+function enrichMissingBackgrounds(payload, body) {
+  const bgItems = getQualifyingBackgrounds(payload);
+  if (!isRichBackgroundDay(bgItems)) return body;
+  const matched = matchBackgroundsInBody(bgItems, body);
+
+  const selectedIndices = new Set();
+  const pick = bg => { if (bg) selectedIndices.add(bg.index); };
+
+  pick(bgItems[0]);
+  pick(bgItems[bgItems.length - 1]);
+
+  const kinds = new Set(bgItems.map(b => b.kind));
+  for (const kind of kinds) {
+    const ofKind = bgItems.filter(b => b.kind === kind);
+    const alreadyCovered = ofKind.some(b => matched.has(b.index));
+    const alreadySelected = ofKind.some(b => selectedIndices.has(b.index));
+    if (!alreadyCovered && !alreadySelected) pick(ofKind[0]);
+  }
+
+  const mealBgs = bgItems.filter(b => b.kind === 'meal');
+  if (mealBgs.length === 2) {
+    pick(mealBgs[0]);
+    pick(mealBgs[1]);
+  }
+
+  const sleepBgs = bgItems.filter(b => b.kind === 'sleep');
+  for (const sbg of sleepBgs) {
+    pick(sbg);
+  }
+
+  const toInsert = bgItems
+    .filter(b => selectedIndices.has(b.index) && !matched.has(b.index))
+    .sort((a, b) => a.index - b.index);
+  if (!toInsert.length) return body;
+
+  const mainIndices = [];
+  for (let i = 0; i < payload.materials.length; i++) {
+    if (payload.materials[i].background !== true) mainIndices.push(i);
+  }
+  if (!mainIndices.length) return body;
+
+  const paras = body.split(/\n+/).map(p => p.trim()).filter(Boolean);
+
+  if (matched.size === 0) {
+    const out = [];
+    if (mainIndices.length > 1 && paras.length === mainIndices.length) {
+      let cursor = 0;
+      for (let k = 0; k < mainIndices.length; k++) {
+        const before = [];
+        while (cursor < toInsert.length && toInsert[cursor].index < mainIndices[k]) {
+          before.push(toInsert[cursor++]);
+        }
+        if (before.length) out.push(formatBackgroundParagraph(before));
+        out.push(paras[k]);
+      }
+      const after = toInsert.slice(cursor);
+      if (after.length) out.push(formatBackgroundParagraph(after));
+      return out.join('\n');
+    }
+
+    const firstMainIdx = mainIndices[0];
+    const before = toInsert.filter(b => b.index < firstMainIdx);
+    const after = toInsert.filter(b => b.index > firstMainIdx);
+    if (before.length) out.push(formatBackgroundParagraph(before));
+    out.push(body.trim());
+    if (after.length) out.push(formatBackgroundParagraph(after));
+    return out.join('\n');
+  }
+
+  const sents = splitBodySentencesWithOffsets(body);
+  if (!sents.length) return body;
+
+  const findSentIdx = pos => {
+    for (let i = 0; i < sents.length; i++) {
+      if (pos >= sents[i].start && pos < sents[i].end) return i;
+    }
+    return sents.length - 1;
+  };
+
+  const anchors = [];
+  for (const [matIdx, span] of matched.entries()) {
+    anchors.push({ matIdx, pos: span.start, sIdx: findSentIdx(span.start) });
+  }
+
+  const bodySpans = getParagraphSpans(body);
+  const bodyEvents = extractLocatedEvents(body, payload.style, bodySpans);
+  const bodySpatial = extractSpatialRelations(body);
+  const bodyQuotes = scanQuotes(body, { strict: false });
+  const mainMaterials = mainIndices.map(i => payload.materials[i]);
+  const toks = mainMaterials.map(m => orderBigrams(m.text));
+  const matchState = { usedEvents: new Set(), nextNormIdx: 0 };
+  for (let i = 0; i < mainMaterials.length; i++) {
+    const uniqRaw = mainMaterials.length > 1 ? [...toks[i]].filter(t => toks.every((s, j) => j === i || !s.has(t))) : [...toks[i]];
+    const uniq = uniqRaw.length ? uniqRaw : [...toks[i]];
+    const mRes = matchMainMaterialInBody(mainMaterials[i], body, payload.style, bodyEvents, bodySpatial, uniq, matchState, bodyQuotes);
+    if (mRes.covered && typeof mRes.pos === 'number' && mRes.pos >= 0) {
+      anchors.push({ matIdx: mainIndices[i], pos: mRes.pos, sIdx: findSentIdx(mRes.pos) });
+    }
+  }
+  anchors.sort((a, b) => a.matIdx - b.matIdx);
+
+  const beforeSent = Array.from({ length: sents.length }, () => []);
+  const afterLast = [];
+
+  for (const bg of toInsert) {
+    const nextAnchor = anchors.find(a => a.matIdx > bg.index);
+    if (nextAnchor) {
+      beforeSent[nextAnchor.sIdx].push(bg);
+    } else {
+      afterLast.push(bg);
+    }
+  }
+
+  let rebuilt = '';
+  for (let i = 0; i < sents.length; i++) {
+    if (beforeSent[i].length) {
+      rebuilt += formatBackgroundParagraph(beforeSent[i]);
+    }
+    rebuilt += sents[i].text;
+    if (sents[i].trailingNewline && i < sents.length - 1) {
+      rebuilt += '\n';
+    }
+  }
+  if (afterLast.length) {
+    rebuilt += (rebuilt.includes('\n') ? '\n' : '') + formatBackgroundParagraph(afterLast);
+  }
+  return rebuilt;
 }

@@ -291,7 +291,7 @@ function familyTimeKey(time){
   return Number.isNaN(d.getTime())?'':String(d.getTime());
 }
 // R81-fix-v1
-function formatFamilyFallback(event,{includeMilkAmount=false}={}){
+function formatFamilyFallback(event,{includeMilkAmount=false,includeSleepStart=false}={}){
   if(!event||typeof event!=='object')return '';
   if(event.kind==='tooth'){const info=String(event.detail||event.label||event.tooth||event.name||'').trim();return info?`出牙：${info}`:'记录了出牙';}
   if(event.kind==='new-food'){const info=String(event.detail||event.food||event.label||event.name||'').trim();return info?`新食材：${info}`:'记录了新食材';}
@@ -313,7 +313,18 @@ function formatFamilyFallback(event,{includeMilkAmount=false}={}){
     const sleepType=FAMILY_SLEEP_TYPES[rawType]||rawType;
     return sleepType?sleepType+'醒了':'睡醒了';
   }
+  if(includeSleepStart&&event.kind==='sleepStart'){
+    const rawType=typeof event.sleepType==='string'?event.sleepType.trim():'';
+    const sleepType=FAMILY_SLEEP_TYPES[rawType]||rawType;
+    return sleepType?`开始${sleepType}`:'开始睡了';
+  }
   return '';
+}
+function familyBackgroundCategory(kind){
+  if(kind==='milk')return 'milk';
+  if(kind==='meal')return 'meal';
+  if(kind==='sleepStart'||kind==='sleepEnd')return 'sleep';
+  return 'other';
 }
 export function buildFamilyPayload(facts,{style='parent'}={}){
   const {events=[]}=extractDiaryEvidence(facts)||{};
@@ -322,6 +333,13 @@ export function buildFamilyPayload(facts,{style='parent'}={}){
   const rawBackgrounds=[];
   const seenMoments=new Set();
   const seenBackgrounds=new Set();
+  const sleepEndStartKeys=new Set();
+  for(const event of events){
+    if(event?.kind==='sleepEnd'&&event.start){
+      const sk=familyTimeKey(event.start);
+      if(sk)sleepEndStartKeys.add(sk);
+    }
+  }
   const makeKey=(event,text)=>{
     const tk=familyTimeKey(event.time);
     return tk?JSON.stringify([tk,text]):(event.id?JSON.stringify(['untimed-id',event.id,text]):JSON.stringify(['untimed',event.kind||'',event.source||'',Boolean(event.planned||event.checked),text,Math.random()]));
@@ -338,13 +356,17 @@ export function buildFamilyPayload(facts,{style='parent'}={}){
       rawMoments.push({idx,period:familyPeriod(event.time),text});
       return;
     }
-    const brief=formatFamilyFallback(event,{includeMilkAmount:true});
+    if(event.kind==='sleepStart'){
+      const sk=familyTimeKey(event.time);
+      if(sk&&sleepEndStartKeys.has(sk))return;
+    }
+    const brief=formatFamilyFallback(event,{includeMilkAmount:true,includeSleepStart:true});
     if(!brief)return;
     const text=safeMaterial(brief,babyName);
     const key=makeKey(event,text);
     if(seenBackgrounds.has(key))return;
     seenBackgrounds.add(key);
-    rawBackgrounds.push({idx,period:familyPeriod(event.time),text,background:true});
+    rawBackgrounds.push({idx,period:familyPeriod(event.time),text,background:true,category:familyBackgroundCategory(event.kind)});
   });
   let chosen=[];
   let totalChars=0;
@@ -354,11 +376,31 @@ export function buildFamilyPayload(facts,{style='parent'}={}){
       chosen.push(item);
       totalChars+=item.text.length;
     }
-    for(const item of rawBackgrounds){
-      if(chosen.length>=10)break;
-      if(totalChars+item.text.length>4500)continue;
+    const pickedBg=new Set();
+    const pickedCategories=new Set();
+    const tryPickBg=bgIdx=>{
+      if(pickedBg.has(bgIdx)||chosen.length>=10)return false;
+      const item=rawBackgrounds[bgIdx];
+      if(!item||totalChars+item.text.length>4500)return false;
+      pickedBg.add(bgIdx);
+      pickedCategories.add(item.category);
       chosen.push(item);
       totalChars+=item.text.length;
+      return true;
+    };
+    if(rawBackgrounds.length){
+      tryPickBg(0);
+      if(rawBackgrounds.length>1)tryPickBg(rawBackgrounds.length-1);
+      for(const cat of ['milk','meal','sleep']){
+        if(pickedCategories.has(cat))continue;
+        for(let i=0;i<rawBackgrounds.length;i++){
+          if(rawBackgrounds[i].category===cat&&tryPickBg(i))break;
+        }
+      }
+      for(let i=0;i<rawBackgrounds.length;i++){
+        if(chosen.length>=10)break;
+        tryPickBg(i);
+      }
     }
     chosen.sort((a,b)=>a.idx-b.idx);
   }else{

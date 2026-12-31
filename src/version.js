@@ -1,1 +1,1 @@
-export const APP_VERSION='R88';
+export const APP_VERSION='R89';
