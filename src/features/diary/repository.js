@@ -1,4 +1,7 @@
+/* R81 2026-12-30(4fdc881) 范围: src/ui/diary.js, src/features/diary/repository.js */
 import { combineCuratedBody, verifyCuratedDraft } from './curated.js';
+import { buildFamilyPayload } from './ai-client.js';
+import { validateFamilyStory } from './family.js';
 
 const STYLES = new Set(['parent', 'baby', 'storybook']);
 const STORE = 'growthDiaries';
@@ -31,7 +34,8 @@ export function diaryId(babyId, date) {
 const STORY_KINDS = new Set(['milk', 'water', 'meal', 'growth', 'tooth', 'new-food', 'sleepStart', 'sleepEnd', 'task', 'moment', 'mealMoment']);
 const ENTRY_KEYS = new Set(['kind', 'id', 'occurredAt', 'label', 'detail', 'private']);
 const FACT_KEYS = new Set(['babyId', 'date', 'babyName', 'entries', 'storyContext']);
-const RECORD_KEYS = new Set(['id', 'babyId', 'date', 'title', 'body', 'style', 'facts', 'curated', 'createdAt', 'updatedAt']);
+const RECORD_KEYS = new Set(['id', 'babyId', 'date', 'title', 'body', 'style', 'facts', 'curated', 'origin', 'createdAt', 'updatedAt']);
+const ORIGINS = new Set(['family-ai', 'family-edited']);
 const CURATED_KEYS = new Set(['version', 'mode', 'mainId', 'reflectionId', 'narrative', 'lockedBody', 'reflection']);
 const CONTEXT_KEYS = new Set(['version', 'events', 'comparisons']);
 const COMPARISON_KEYS = new Set(['kind', 'current', 'reference', 'unit', 'referenceDate', 'sampleCount']);
@@ -153,6 +157,7 @@ export function isDiaryRecord(record) {
     && isTimestamp(record.createdAt) && isTimestamp(record.updatedAt)
     && Date.parse(record.createdAt) <= Date.parse(record.updatedAt);
   if (!baseValid) return false;
+  if (Object.hasOwn(record, 'origin') && (!ORIGINS.has(record.origin) || Object.hasOwn(record, 'curated'))) return false;
   if (!Object.hasOwn(record, 'curated')) return true;
   return isCuratedMeta(record.curated, record.body)
     && verifyCuratedDraft(record.facts, {
@@ -179,14 +184,22 @@ export async function listDiaries(repository, { babyId }) {
   return records.map(record => assertDiaryRecord(record, babyId, record.date)).sort((a, b) => b.date.localeCompare(a.date));
 }
 
-export async function saveDiary(repository, { babyId, date, title, body, style, facts, curated },
+export async function saveDiary(repository, { babyId, date, title, body, style, facts, curated, origin },
   { now = () => new Date().toISOString() } = {}) {
   const id = diaryId(babyId, date);
   if (!isText(title) || !isText(body) || !STYLES.has(style) || !isFacts(facts, babyId, date)) throw new Error('日记内容无效');
   // Persist only known, serializable fields from the evidence snapshot, not UI state or services.
   const evidence = { babyId, date, babyName: facts.babyName, entries: facts.entries.map(copyEntry),
     ...(Object.hasOwn(facts, 'storyContext') ? { storyContext: copyStoryContext(facts.storyContext) } : {}) };
-  let persistedCurated;
+  let persistedCurated, persistedOrigin;
+  if (origin !== undefined && origin !== null) {
+    if (!ORIGINS.has(origin) || (curated !== undefined && curated !== null)) throw new Error('日记来源无效');
+    if (origin === 'family-ai') {
+      const check = validateFamilyStory(buildFamilyPayload(evidence, { style }), { title, body });
+      if (check === false || (check && typeof check === 'object' && (check.ok === false || check.valid === false))) throw new Error(check.reason || check.error || 'AI 日记校验未通过');
+    }
+    persistedOrigin = origin;
+  }
   if (curated !== undefined && curated !== null) {
     if (!isObject(curated)) throw new Error('日记内容无效');
     persistedCurated = copyCurated(curated);
@@ -207,6 +220,7 @@ export async function saveDiary(repository, { babyId, date, title, body, style, 
     const updatedAt = previous && Date.parse(previous.updatedAt) > Date.parse(time) ? previous.updatedAt : time;
     const record = { id, babyId, date, title, body, style, facts: evidence,
       ...(persistedCurated ? { curated: persistedCurated } : {}),
+      ...(persistedOrigin ? { origin: persistedOrigin } : {}),
       createdAt: previous?.createdAt ?? time, updatedAt };
     return tx.put(STORE, assertDiaryRecord(record, babyId, date));
   });

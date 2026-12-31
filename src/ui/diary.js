@@ -1,9 +1,12 @@
 import{localDateKey}from'../core/dates.js';
 import{buildDiaryFacts}from'../features/diary/facts.js';
 import{generateCuratedDiaryDraft,buildDiaryRecordCard,combineCuratedBody,curatedDraftOrigin}from'../features/diary/curated.js';
-import{generateCuratedNarrativeDiary,readAiConfig,saveAiConfig}from'../features/diary/ai-client.js';
+import{generateFamilyDiary,readAiConfig,saveAiConfig}from'../features/diary/ai-client.js';
 import{getDiary,listDiaries,saveDiary}from'../features/diary/repository.js';
 import{esc}from'./render.js';
+// R81-fix-v1
+function sanitizeFamilyFacts(facts){if(!facts||typeof facts!=='object')return facts;const entries=Array.isArray(facts.entries)?facts.entries:[];const privateIds=new Set(entries.filter(e=>e?.private===true).map(e=>e.id).filter(Boolean));const next={babyId:facts.babyId,date:facts.date,babyName:facts.babyName,entries:entries.filter(e=>e?.private!==true)};if(facts.storyContext&&typeof facts.storyContext==='object'){const events=Array.isArray(facts.storyContext.events)?facts.storyContext.events.filter(ev=>ev&&typeof ev==='object'&&ev.private!==true&&!privateIds.has(ev.id)&&!privateIds.has(ev.entryId)&&!privateIds.has(ev.eventId)&&!privateIds.has(ev.sourceId)):facts.storyContext.events;next.storyContext={...facts.storyContext,events};}return next;}
+function hasAiConfig(){try{return Boolean(readAiConfig());}catch{return false;}}
 
 const styles={parent:'父母视角',baby:'宝宝第一人称',storybook:'绘本风'};
 const dateIsValid=value=>{
@@ -14,9 +17,9 @@ const dateIsValid=value=>{
 const errorText=error=>error?.message||String(error);
 
 // Editor state survives unrelated app renders; asynchronous results are scoped to one baby and day.
-export function createDiarySession({repository,now=()=>new Date(),confirm=globalThis.confirm,notify=()=>{},read=getDiary,list=listDiaries,build=buildDiaryFacts,generate=generateCuratedDiaryDraft,generateAI=generateCuratedNarrativeDiary,write=saveDiary,onChange=()=>{}}){
+export function createDiarySession({repository,now=()=>new Date(),confirm=globalThis.confirm,notify=()=>{},read=getDiary,list=listDiaries,build=buildDiaryFacts,generate=generateCuratedDiaryDraft,generateAI=generateFamilyDiary,write=saveDiary,onChange=()=>{}}){
   let state={},epoch=0,paused=false;
-  const blank=(babyId=null,date=localDateKey(now()),babyName="",birthday="")=>({babyId,babyName,birthday,date,editing:false,selectedStyle:'parent',style:'parent',title:'',body:'',facts:null,curated:null,review:null,saved:false,savedDates:[],dirty:false,busy:false,loaded:false,status:'',error:''});
+  const blank=(babyId=null,date=localDateKey(now()),babyName="",birthday="")=>({babyId,babyName,birthday,date,editing:false,selectedStyle:'parent',style:'parent',title:'',body:'',facts:null,curated:null,origin:null,review:null,saved:false,savedDates:[],dirty:false,busy:false,loaded:false,status:'',error:''});
   state=blank();
   function update(values,reason='draw'){Object.assign(state,values);onChange(reason)}
   const current=token=>token===epoch&&!paused;
@@ -35,7 +38,7 @@ export function createDiarySession({repository,now=()=>new Date(),confirm=global
       if(record&&(record.babyId!==babyId||record.date!==date))throw new Error('日记与当前宝宝或日期不匹配');
       const savedDates=[...new Set(records.filter(item=>item.babyId===babyId&&dateIsValid(item.date)&&item.date<=localDateKey(now())).map(item=>item.date))].sort().reverse();
       const style=record&&Object.hasOwn(styles,record.style)?record.style:'parent';
-      update({loaded:true,busy:false,savedDates,saved:Boolean(record),selectedStyle:style,style,title:record?.title||'',body:record?.body||'',facts:record?.facts||null,curated:record?.curated?{...record.curated}:null,status:''});
+      update({loaded:true,busy:false,savedDates,saved:Boolean(record),selectedStyle:style,style,title:record?.title||'',body:record?.body||'',facts:record?.facts||null,curated:record?.curated?{...record.curated}:null,origin:record?.origin||null,status:''});
       return true;
     }catch(error){if(current(token))update({busy:false,loaded:false,status:'',error:'读取日记失败：'+errorText(error)});return false}
   }
@@ -62,7 +65,7 @@ export function createDiarySession({repository,now=()=>new Date(),confirm=global
       return;
     }
     if(!['title','body'].includes(field))return;
-    if(state[field]!==value)update({[field]:value,dirty:true,error:'',status:''},'edit');
+    if(state[field]!==value)update({[field]:value,...(state.origin==='family-ai'&&(field==='title'||field==='body')?{origin:'family-edited'}:{}),dirty:true,error:'',status:''},'edit');
   }
   function beginEdit(){if(!paused&&state.loaded&&!state.busy)update({editing:true,error:''},'editing')}
   function preview(){if(!state.busy)update({editing:false},'preview')}
@@ -88,7 +91,9 @@ export function createDiarySession({repository,now=()=>new Date(),confirm=global
       // Pass any optional comparison context through unchanged; the repository
       // validates and retains only its permitted, minimal derived evidence.
       const curated=draft.curated?{...draft.curated}:null;
-      update({busy:false,editing:false,style:draft.style,title:draft.title,body:draft.body,facts,curated,dirty:true,status:hasPublic?'':'这一天暂无可用于日记的记录，可点击编辑补充。'},'generated');
+      const origin=curated?null:(draft.origin==='family-ai'||draft.origin==='family-edited'?draft.origin:null);
+      const nextFacts=origin==='family-ai'?sanitizeFamilyFacts(facts):facts;
+      update({busy:false,editing:false,style:draft.style,title:draft.title,body:draft.body,facts:nextFacts,curated,origin,dirty:true,status:hasPublic?'':'这一天暂无可用于日记的记录，可点击编辑补充。'},'generated');
       return true;
     }catch(error){if(current(token))update({busy:false,error:'生成草稿失败：'+errorText(error),review:mode==='ai'?(error?.review||null):null,status:''},'generate-error');return false}
   }
@@ -99,7 +104,7 @@ export function createDiarySession({repository,now=()=>new Date(),confirm=global
     // Do not invent source facts for manually written text.
     const cleanCurated=curated?{...curated,reflection:String(curated.reflection||'').trim()}:null;
     const savedBody=cleanCurated?combineCuratedBody(cleanCurated.lockedBody,cleanCurated.reflection):body.trim();
-    const input={babyId,date,title:title.trim(),body:savedBody,style,facts:facts||{babyId,date,babyName,entries:[]},...(cleanCurated?{curated:cleanCurated}:{})};
+    const input={babyId,date,title:title.trim(),body:savedBody,style,facts:facts||{babyId,date,babyName,entries:[]},...(cleanCurated?{curated:cleanCurated}:state.origin?{origin:state.origin}:{})};
     const token=++epoch;
     update({busy:true,error:'',status:'正在保存…'});
     try{
@@ -184,13 +189,13 @@ function recordCardHtml(facts){
 export function diaryView(state,{today=localDateKey()}={}){
   const editable=state.loaded&&!state.busy,locked=editable?'':' disabled',busy=state.busy?' disabled':'';
   const hasStory=Boolean(state.title.trim()||state.body.trim()),editing=state.editing===true,isCurated=Boolean(state.curated);
-  const origin=hasStory?curatedDraftOrigin(state.curated):'empty';
+  const origin=hasStory?(state.origin==='family-ai'||state.origin==='family-edited'?state.origin:curatedDraftOrigin(state.curated)):'empty';const isFamily=origin==='family-ai'||origin==='family-edited';
   const canSave=editable&&Boolean(state.title.trim()&&state.body.trim());
   const showSave=editing||state.dirty;
   const age=diaryAge(state.birthday,state.date);
   const savedText=state.dirty?'未保存的草稿':state.saved?'已保存':'';
   const firstAction=!hasStory&&!editing?`<button id="diary-generate" type="button" class="button diary-outline"${locked}>整理今日事实</button><button id="diary-edit" class="button diary-outline" type="button"${locked}>自己写</button>`:'';
-  const originBanner=!editing&&origin==='local'?`<p class="diary-origin-banner" data-diary-origin="local">本地事实整理（非 AI 成稿）· 仅按当天真实记录整理，未自动生成套话感想。</p>`:origin==='ai'&&!editing?`<p class="diary-origin-banner" data-diary-origin="ai">AI 辅助润色 · 事实句已按当天记录锁定，感想可自由修改。</p>`:'';
+  const originBanner=editing?'':origin==='family-ai'?`<p class="diary-origin-banner" data-diary-origin="family-ai">AI生成·请核对 · 标题与正文可自由编辑。</p>`:origin==='family-edited'?`<p class="diary-origin-banner" data-diary-origin="family-edited">家长已编辑 · 标题与正文可继续修改或保存。</p>`:origin==='local'?`<p class="diary-origin-banner" data-diary-origin="local">本地事实整理（非 AI 成稿）· 仅按当天真实记录整理，未自动生成套话感想。</p>`:origin==='ai'?`<p class="diary-origin-banner" data-diary-origin="ai">旧版辅助整理 · 事实句已按当天记录锁定，感想可自由修改。</p>`:'';
   const reflectionHint=!editing&&isCurated&&!String(state.curated?.reflection||'').trim()?`<p class="diary-reflection-hint">感想留空：点击「编辑感想」写下你此刻的真实感受。</p>`:'';
   const story=editing
     ?(isCurated
@@ -200,7 +205,7 @@ export function diaryView(state,{today=localDateKey()}={}){
     :`<div class="diary-blank"><span class="diary-blank-mark" aria-hidden="true">✳</span><h3>每一天，都值得记下</h3><p>把日常里的小事，写成属于这一天的回忆。</p></div>`;
   const moreGenerate=hasStory||editing?`<button id="diary-generate" type="button" class="button diary-outline"${locked}>重新整理本地事实</button>`:'';
   const editAction=hasStory&&!editing?`<button id="diary-edit" type="button" class="button diary-outline"${locked}>${isCurated?'编辑感想':'编辑日记'}</button>`:editing?`<button id="diary-preview" type="button" class="button diary-outline"${locked}>预览日记</button>`:'';
-  const dataCard=isCurated&&state.facts?recordCardHtml(state.facts):'';
+  const dataCard=(isCurated||isFamily)&&state.facts?recordCardHtml(state.facts):'';
   return `<div class="diary-heading"><div><p class="eyebrow">平凡日子里的小小回忆</p><h2 id="diary-title">成长日记</h2></div><span class="diary-heading-mark" aria-hidden="true">✦</span></div>
     <div class="diary-selectors"><label for="diary-date">日期<input id="diary-date" type="date" value="${esc(state.date)}" max="${esc(today)}"${busy}></label><label for="diary-history">往期日记<select id="diary-history"${busy}${state.savedDates.length?'':' disabled'}><option value="">${state.savedDates.length?'选择往期':'暂无往期'}</option>${state.savedDates.map(date=>`<option value="${esc(date)}"${date===state.date?' selected':''}>${esc(date)}</option>`).join('')}</select></label></div>
     <article class="diary-paper${editing?' diary-paper-editing':''}" aria-label="日记书页"><header class="diary-paper-meta"><div><time datetime="${esc(state.date)}">${esc(pageDate(state.date))}</time>${age?`<span class="diary-age">${esc(age)}</span>`:''}</div><span id="diary-saved" class="diary-badge" data-diary-status="${state.dirty?'draft':state.saved?'saved':'empty'}"${savedText?'':' hidden'}>${savedText}</span></header>
@@ -208,12 +213,12 @@ export function diaryView(state,{today=localDateKey()}={}){
     <div id="diary-status" class="diary-status" role="status" aria-live="polite"${state.status?'':' hidden'}>${esc(state.status)}</div><p id="diary-error" class="dialog-error" role="alert" style="white-space:pre-line;overflow-wrap:anywhere"${state.error?'':' hidden'}>${esc(state.error)}</p>
     ${state.review?`<details class="diary-tools"><summary>查看 AI 待校对稿（未通过核对）</summary><div class="diary-tools-content"><p>这不是最终日记，可能存在时间、数值、顺序或虚构内容。请对照实际记录，必要时手动编辑；原稿和已保存日记未被替换。</p><h3>${esc(state.review.title)}</h3><div class="diary-story-body">${esc(state.review.body)}</div></div></details>`:''}
     <button id="diary-retry" class="button diary-outline" type="button"${!state.loaded&&!state.busy&&state.error?'':' hidden'}>重新读取</button>
-    <div class="diary-actions"><button id="diary-ai" type="button" class="button diary-main"${locked}>AI 生成日记</button>${firstAction}<button id="diary-save" type="button" class="button diary-main"${showSave?'':' hidden'}${canSave?'':' disabled'}>保存日记</button>${editAction}</div>
+    <p id="diary-ai-hint" class="diary-ai-hint"${hasAiConfig()?' hidden':''}>未配置 AI 服务，请在「文风与更多 → AI 服务设置」中配置</p><div class="diary-actions"><button id="diary-ai" type="button" class="button diary-main"${locked}>AI 生成日记</button>${firstAction}<button id="diary-save" type="button" class="button diary-main"${showSave?'':' hidden'}${canSave?'':' disabled'}>保存日记</button>${editAction}</div>
     <details id="diary-tools" class="diary-tools"><summary>文风与更多</summary><div class="diary-tools-content"><label for="diary-style">草稿风格</label><select id="diary-style"${locked}>${Object.entries(styles).map(([key,label])=>`<option value="${key}"${key===state.selectedStyle?' selected':''}>${label}</option>`).join('')}</select>${moreGenerate}<p>本地模板沿一天的时间线、结合可用的往日记录生成草稿，不联网。默认不写入私密记录，可自行编辑。</p><details><summary>AI 服务设置</summary><label for="diary-ai-url">服务地址</label><input id="diary-ai-url" type="url" placeholder="https://…"><label for="diary-ai-token">日记访问码（非 API Key）</label><input id="diary-ai-token" type="password" autocomplete="off"><button id="diary-ai-config" type="button" class="button diary-outline"${locked}>保存到本机</button><button id="diary-ai-clear" type="button" class="button diary-outline"${locked}>清除设置</button><p id="diary-ai-status" role="status"></p><p>访问码仅保存于此设备的浏览器中，不会进入备份。请勿在共用设备保存。仅主动点击 AI 生成并确认发送内容后联网；本地模板和手动编辑保持可用。</p></details></div></details>
     ${dataCard}`;
 }
 
-export function createDiaryPanel({repository,document=globalThis.document,now=()=>new Date(),notify=()=>{},confirm=globalThis.confirm,build=buildDiaryFacts,generate=generateCuratedDiaryDraft,generateAI=generateCuratedNarrativeDiary}){
+export function createDiaryPanel({repository,document=globalThis.document,now=()=>new Date(),notify=()=>{},confirm=globalThis.confirm,build=buildDiaryFacts,generate=generateCuratedDiaryDraft,generateAI=generateFamilyDiary}){
   let panel=null;
   const session=createDiarySession({repository,now,notify,confirm,build,generate,generateAI,onChange:draw});
   function draw(reason){
@@ -249,7 +254,7 @@ export function createDiaryPanel({repository,document=globalThis.document,now=()
     q('#diary-ai').onclick=()=>session.generateDraft('ai');
     let aiConfig=readAiConfig();
     const updateAiStatus=()=>{
-      q('#diary-ai-status').textContent=aiConfig?'已配置，访问码不显示。':'尚未配置 AI 服务。';
+      q('#diary-ai-status').textContent=aiConfig?'已配置，访问码不显示。':'尚未配置 AI 服务。';const hintEl=q('#diary-ai-hint');if(hintEl){hintEl.hidden=Boolean(aiConfig);hintEl.textContent='未配置 AI 服务，请在「文风与更多 → AI 服务设置」中配置';}
       q('#diary-ai-token').placeholder=aiConfig?'已保存，修改地址时请重新输入':'请输入访问码';
     };
     if(aiConfig)q('#diary-ai-url').value=aiConfig.endpoint;

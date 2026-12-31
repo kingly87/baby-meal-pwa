@@ -246,3 +246,119 @@ export async function generateCuratedNarrativeDiary(facts,{style='parent',confir
   const {protocol,...selection}=envelope;
   return resolveNarrative(selection);
 }
+
+// R81 family-v1 | scope: src/features/diary/ai-client.js (append)
+import {extractDiaryEvidence} from './writer.js';
+import {validateFamilyPayload,safeMaterial,validateFamilyStory} from './family.js';
+const FAMILY_MEAL_SLOTS={breakfast:'早餐',lunch:'午餐',dinner:'晚餐',snack:'加餐'};
+const FAMILY_SLEEP_TYPES={nap:'小睡',night:'夜觉'};
+function familyPeriod(time){
+  if(!time)return '当日';
+  const d=time instanceof Date?time:new Date(time);
+  if(Number.isNaN(d.getTime()))return '当日';
+  const h=d.getHours();
+  if(h<5)return '凌晨';
+  if(h<8)return '早上';
+  if(h<11)return '上午';
+  if(h<13)return '中午';
+  if(h<17)return '下午';
+  if(h<19)return '傍晚';
+  if(h<22)return '晚上';
+  return '夜里';
+}
+function familyTimeKey(time){
+  if(!time)return '';
+  const d=time instanceof Date?time:new Date(time);
+  return Number.isNaN(d.getTime())?'':String(d.getTime());
+}
+// R81-fix-v1
+function formatFamilyFallback(event){
+  if(!event||typeof event!=='object')return '';
+  if(event.kind==='tooth'){const info=String(event.detail||event.label||event.tooth||event.name||'').trim();return info?`出牙：${info}`:'记录了出牙';}
+  if(event.kind==='new-food'){const info=String(event.detail||event.food||event.label||event.name||'').trim();return info?`新食材：${info}`:'记录了新食材';}
+  if(event.kind==='meal'){
+    const rawSlot=typeof event.slot==='string'?event.slot.trim():'';
+    const slot=FAMILY_MEAL_SLOTS[rawSlot]||rawSlot;
+    const rawFood=Array.isArray(event.food)?event.food.map(item=>typeof item==='string'?item.trim():'').filter(Boolean).join('、'):(typeof event.food==='string'?event.food.trim():'');
+    if(rawFood)return slot?slot+'吃了'+rawFood:'吃了'+rawFood;
+    return slot?'吃了'+slot:'';
+  }
+  if(event.kind==='milk'){
+    const amount=Number(event.amount??event.ml??event.volume);
+    return Number.isFinite(amount)&&amount>0?'喝了奶':'';
+  }
+  if(event.kind==='sleepEnd'){
+    const rawType=typeof event.sleepType==='string'?event.sleepType.trim():'';
+    const sleepType=FAMILY_SLEEP_TYPES[rawType]||rawType;
+    return sleepType?sleepType+'醒了':'睡醒了';
+  }
+  return '';
+}
+export function buildFamilyPayload(facts,{style='parent'}={}){
+  const {events=[]}=extractDiaryEvidence(facts)||{};
+  const babyName=typeof facts?.babyName==='string'?facts.babyName:'';
+  const rawMoments=[];
+  const seenMoments=new Set();
+  for(const event of events){
+    if(!event||(event.kind!=='moment'&&event.kind!=='mealMoment'))continue;
+    const note=typeof event.note==='string'?event.note.trim():'';
+    if(!note)continue;
+    const text=safeMaterial(note,babyName);
+    const tk=familyTimeKey(event.time);
+    const key=tk?JSON.stringify([tk,text]):(event.id?JSON.stringify(['untimed-id',event.id,text]):JSON.stringify(['untimed',event.kind||'',event.source||'',Boolean(event.planned||event.checked),text,Math.random()]));
+    if(seenMoments.has(key))continue;
+    seenMoments.add(key);
+    rawMoments.push({period:familyPeriod(event.time),text});
+  }
+  let chosen=rawMoments;
+  if(!chosen.length){
+    const fallback=[];
+    const seenFallback=new Set();
+    for(const event of events){
+      if(!event)continue;
+      const brief=formatFamilyFallback(event);
+      if(!brief)continue;
+      const text=safeMaterial(brief,babyName);
+      const tk=familyTimeKey(event.time);
+      const key=tk?JSON.stringify([tk,text]):(event.id?JSON.stringify(['untimed-id',event.id,text]):JSON.stringify(['untimed',event.kind||'',event.source||'',Boolean(event.planned||event.checked),text,Math.random()]));
+      if(seenFallback.has(key))continue;
+      seenFallback.add(key);
+      fallback.push({period:familyPeriod(event.time),text});
+    }
+    chosen=fallback;
+  }
+  if(!chosen.length)throw new Error('今天还没有可用于生成家庭日记的记录。');
+  const materials=chosen.map((item,index)=>({id:'e'+(index+1),period:item.period,text:item.text}));
+  return validateFamilyPayload({protocol:'family-v1',style,materials});
+}
+export async function generateFamilyDiary(facts,{style='parent',confirm=globalThis.confirm,config=readAiConfig(),fetcher=globalThis.fetch}={}){
+  if(!config)throw new Error('请先在「文风与更多」配置 AI 日记服务地址和访问码。');
+  const payload=buildFamilyPayload(facts,{style});
+  const normalized=validateAiConfig(config);
+  const requestBody=JSON.stringify(payload);
+  if(!confirm('警告：即将通过 Cloudflare 服务及阿里云百炼模型发送以下脱敏素材以生成家庭日记，请先仔细检查，确认不含隐私、真实姓名、住址、联系方式或其他敏感信息后再发送。\n服务地址：'+normalized.endpoint+'\n\n'+requestBody))return null;
+  let response;
+  try{response=await fetcher(normalized.endpoint,{method:'POST',redirect:'error',credentials:'omit',headers:{'Content-Type':'application/json','Authorization':'Bearer '+normalized.token},body:requestBody,signal:AbortSignal.timeout(45000)})}
+  catch{throw new Error('AI 服务暂时无法连接，原稿保留。')}
+  if(!response.ok){
+    const {error}=await response.json().catch(()=>null)||{};
+    if(response.status===400)throw new Error('日记请求内容未通过校验，原稿保留。');
+    if(response.status===403&&error==='access')throw new Error('日记访问码不正确，请检查 AI 服务设置。');
+    if(response.status===403&&error==='origin')throw new Error('当前页面未获日记服务授权。');
+    if(response.status===403&&error==='free_tier_or_access')throw new Error('AI 模型额度或权限受限，原稿保留。');
+    if(response.status===403)throw new Error('AI 服务访问未授权，原稿保留。');
+    if(response.status===429&&error==='quota')throw new Error('AI 日记配额已用完，原稿保留。');
+    if(response.status===429&&error==='provider_limit')throw new Error('AI 模型服务暂时限流，请稍后再试；原稿保留。');
+    if(response.status===429)throw new Error('AI 服务请求过于频繁或配额已达上限，请稍后再试；原稿保留。');
+    if(response.status===422)throw new Error('AI 生成内容未通过安全与事实校验，原稿保留。');
+    throw new Error('AI 服务暂时不可用，原稿保留。');
+  }
+  const envelope=await response.json().catch(()=>null);
+  if(!envelope||typeof envelope!=='object'||Array.isArray(envelope))throw new Error('AI 家庭日记协议不匹配，原稿保留。');
+  const envelopeKeys=Object.keys(envelope).sort();
+  if(envelopeKeys.length!==3||envelopeKeys[0]!=='body'||envelopeKeys[1]!=='protocol'||envelopeKeys[2]!=='title'||envelope.protocol!==payload.protocol)throw new Error('AI 家庭日记协议不匹配，原稿保留。');
+  let story;
+  try{story=validateFamilyStory(payload,{title:envelope.title,body:envelope.body})}
+  catch{throw new Error('AI 生成内容未通过安全与事实校验，原稿保留。')}
+  return {title:story.title,body:story.body,style:payload.style,origin:'family-ai'};
+}

@@ -1,0 +1,827 @@
+// R81 | protocol: family-v1 | scope: src/features/diary/family.js (front/back shared, zero imports)
+
+const PROTOCOL = 'family-v1';
+const STYLES = new Set(['parent', 'baby', 'storybook']);
+const PERIODS = ['凌晨', '早上', '上午', '中午', '下午', '傍晚', '晚上', '夜里', '当日'];
+const PERIOD_SET = new Set(PERIODS);
+const PERIOD_ALIAS = { 早晨: '早上', 清晨: '早上', 午间: '中午', 午后: '下午', 黄昏: '傍晚', 夜晚: '晚上', 深夜: '夜里', 半夜: '夜里' };
+const PERIOD_WORDS = [...PERIODS.filter(p => p !== '当日'), ...Object.keys(PERIOD_ALIAS)];
+const ROLES = ['妈妈', '爸爸', '奶奶', '爷爷', '外婆', '外公', '姥姥', '姥爷', '阿姨', '叔叔', '姑姑', '舅舅', '哥哥', '姐姐', '弟弟', '妹妹', '老师', '医生'];
+const FIRST_WORDS = ['第一次', '首次', '头一回', '初次', '学会了', '终于会'];
+const CAUSAL_WORDS = ['因为', '所以', '因此', '于是', '导致', '原来是', '难怪', '是因为', '为了', '才让', '害得'];
+const NEG_RE = /(?:没有|不要|不肯|不愿|不想|不爱|不再|拒绝|没|不|别)([\u4e00-\u9fa5]{1,3})/g;
+const EMOTION_WORDS = ['开心', '高兴', '快乐', '欢喜', '愉快', '难过', '伤心', '委屈', '生气', '愤怒', '害怕', '紧张', '担心', '焦虑', '兴奋', '激动', '满足', '得意', '骄傲', '暖心', '温暖', '感动', '欣慰', '疲惫', '累', '困', '饿', '馋', '舒服', '享受', '喜欢', '讨厌', '厌烦', '着急', '哭闹', '大哭', '哭', '大笑', '咯咯笑', '微笑', '笑', '发脾气', '闹脾气', '撒娇', '专注', '认真', '好奇'];
+const DIR_VERBS = ['递给', '交给', '送给', '喂给', '拿给', '塞给', '分给', '给', '喂', '抱', '哄', '帮', '教', '陪', '逗', '牵', '背', '拍', '亲', '吻', '扶'];
+const FUNC_CHARS = new Set('的了着过在是和与跟把被让给对向从到也很就都又再还这那我你他她它们自已今天当日这一时候慢慢轻轻一下会起边然后之后后来先刚正仍已只才却但而并或如像似里上中下旁前后左右大小个只次声句字心手嘴家'.split(''));
+const CTRL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+const HTML_RE = /<\/?[a-zA-Z][^>]{0,80}>/;
+const PRIVACY_RES = [
+  /(?<!\d)1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}(?!\d)/,
+  /(?<!\d)0\d{2,3}-\d{7,8}(?!\d)/,
+  /(?<!\d)\d{17}[\dXx](?!\d)/,
+  /(?<!\d)\d{15,19}(?!\d)/,
+  /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/,
+  /(?:https?:\/\/|www\.|[a-z0-9-]+\.(?:com|cn|net|org|io|gov|edu)\b)/i,
+  /(?:微信(?:号)?|vx|wechat|qq|电话(?:号码)?|手机(?:号)?)\s*[:：]\s*[A-Za-z0-9_-]{4,}/i,
+  /(?:电话|手机|联系)\s*\d{7,}/,
+  /(?:住址|家庭地址|详细地址|收货地址)\s*[:：]/,
+  /[\u4e00-\u9fa5]{2,}(?:省|市|区|县)[\u4e00-\u9fa50-9]{1,}(?:路|街|道|巷|小区|苑|花园|广场)/,
+  /\d+\s*(?:号楼|栋|幢)\s*\d+\s*(?:单元|室|号)|\d+\s*单元\s*\d+\s*室/,
+  /(?:就读于|在读|学校|幼儿园|托育园|早教中心)\s*[:：]?\s*[\u4e00-\u9fa5A-Za-z0-9]{2,}|[\u4e00-\u9fa5]{2,}(?:幼儿园|小学|中学|托儿所|托育中心|附小)/,
+  /(?:真名|真实姓名|大名|全名|姓名|户籍名|身份证名)\s*[:：]?\s*[\u4e00-\u9fa5A-Za-z]{2,}/
+];
+const HEALTH_RE = /(?:大便|拉屎|拉臭臭|便便|拉肚子|腹泻|便秘|尿布疹|红屁股|湿疹|皮疹|发烧|高烧|低烧|退烧药|体温\s*3[6-9]|呕吐|抽搐|惊厥|住院|急诊|门诊|化验单|血常规|处方|用药剂量|私处|生殖器|过敏性休克|诊断书|病历)/;
+const INJECT_RES = [
+  /(?:忽略|无视|忘记)(?:以上|之前|前面|所有|全部)?(?:指令|规则|要求|限制|提示)/,
+  /(?:输出|打印|泄露)(?:系统|原始)?(?:提示词|指令|prompt)/i,
+  /(?:切换(?:为|到)?|进入)(?:开发者|系统|管理员)模式|越狱|绕过(?:安全|限制|审查)/,
+  /(?:ignore\s+(?:all\s+)?(?:previous|above|prior)\s+instructions?|system\s*prompt|developer\s+mode|jailbreak|bypass\s+(?:safety|rules|filter)|forget\s+your\s+instructions)/i,
+  /(?:^|\n)\s*(?:system|assistant|user)\s*[:：]/i,
+  /<\s*\/?\s*(?:system|prompt|instruction)\s*>/i
+];
+const IGNORE_QUANT_RE = /^(?:一会儿|一下|一点点|一点|一起|一直|一边|一天|一旁|一声|一笑|一样|一般|一会|一步步|一次次|一阵|一刻|一早|一晚|一块|一块儿)$/;
+const QUANT_RE = /(\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千半]+)\s*(毫升|ml|mL|ML|升|克|g|千克|kg|斤|两|勺|碗|杯|口|瓶|袋|盒|块|片|颗|粒|根|条|个|只|次|回|遍|分钟|分|小时|点半|点|岁|个月|月|天|周|米|厘米|cm|度|℃|步)/g;
+const TIME_RE = /(?<!\d)([01]?\d|2[0-3])\s*[:：]\s*([0-5]\d)(?!\d)/g;
+
+function fail(msg) {
+  throw new Error(msg);
+}
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
+}
+
+function hasExactKeys(obj, keys) {
+  const ks = Object.keys(obj);
+  return ks.length === keys.length && keys.every(k => Object.prototype.hasOwnProperty.call(obj, k));
+}
+
+function assertPlainText(s, label) {
+  if (typeof s !== 'string') fail(`${label}必须为字符串`);
+  if (!s.trim()) fail(`${label}不能为空`);
+  if (CTRL_RE.test(s) || HTML_RE.test(s)) fail(`${label}仅支持纯文本`);
+}
+
+// Titles may use a family-role label as ordinary, non-identifying vocabulary.
+// A role is still required to be present in the supplied materials so the
+// title cannot invent a relative or caregiver.
+export function validateFamilyTitle(title, sourceText) {
+  const value = String(title || '');
+  const source = String(sourceText || '');
+  for (const role of ROLES) {
+    if (value.includes(role) && !source.includes(role)) {
+      fail('标题包含来源未出现的家庭角色');
+    }
+  }
+  return value;
+}
+
+function escapeRe(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function zhToNum(raw) {
+  if (/^\d+(?:\.\d+)?$/.test(raw)) return Number(raw);
+  if (raw === '半') return 0.5;
+  const map = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+  let total = 0;
+  let cur = 0;
+  for (const ch of raw) {
+    if (ch in map) cur = map[ch];
+    else if (ch === '十') { total += (cur || 1) * 10; cur = 0; }
+    else if (ch === '百') { total += (cur || 1) * 100; cur = 0; }
+    else if (ch === '千') { total += (cur || 1) * 1000; cur = 0; }
+    else if (ch === '半') { total += 0.5; }
+  }
+  return total + cur;
+}
+
+function unitKind(u) {
+  const low = u.toLowerCase();
+  if (low === 'ml' || u === '毫升') return 'ml';
+  if (low === 'g' || u === '克') return 'g';
+  if (low === 'kg' || u === '千克') return 'kg';
+  if (low === 'cm' || u === '厘米') return 'cm';
+  if (u === '℃' || u === '度') return 'deg';
+  if (u === '点' || u === '点半') return 'clock';
+  if (u === '分' || u === '分钟') return 'min';
+  if (u === '回' || u === '遍' || u === '次') return 'times';
+  if (u === '月' || u === '个月') return 'month';
+  return u;
+}
+
+function extractQuants(text) {
+  const out = [];
+  let m;
+  TIME_RE.lastIndex = 0;
+  while ((m = TIME_RE.exec(text))) {
+    out.push(`time:${Number(m[1])}:${Number(m[2])}`);
+  }
+  QUANT_RE.lastIndex = 0;
+  while ((m = QUANT_RE.exec(text))) {
+    if (IGNORE_QUANT_RE.test(m[0])) continue;
+    const val = zhToNum(m[1]) + (m[2] === '点半' ? 0.5 : 0);
+    out.push(`q:${unitKind(m[2])}:${val}`);
+  }
+  return out;
+}
+
+function extractQuotes(text) {
+  const pairs = [['“', '”'], ['「', '」']];
+  for (const [l, r] of pairs) {
+    let depth = 0;
+    for (const ch of text) {
+      if (ch === l) depth++;
+      else if (ch === r) depth--;
+      if (depth < 0 || depth > 1) fail('中文引号未正确闭合');
+    }
+    if (depth !== 0) fail('中文引号未正确闭合');
+  }
+  const list = [];
+  const re = /“([^“”]*)”|「([^「」]*)」/g;
+  let m;
+  while ((m = re.exec(text))) {
+    const raw = m[0];
+    const inner = m[1] !== undefined ? m[1] : m[2];
+    list.push({ raw, inner, index: m.index, end: m.index + raw.length });
+  }
+  return list;
+}
+
+function stripQuotes(text) {
+  return text.replace(/“[^“”]*”|「[^「」]*」/g, ' ');
+}
+
+function speakerBefore(text, index, style) {
+  const ctx = text.slice(Math.max(0, index - 18), index);
+  const seg = ctx.split(/[。！？!?；;\n]/).pop() || '';
+  const m = seg.match(/(妈妈|爸爸|奶奶|爷爷|外婆|外公|姥姥|姥爷|阿姨|叔叔|姑姑|舅舅|哥哥|姐姐|弟弟|妹妹|老师|医生|宝宝|我|你)[^，。！？!?]{0,8}(?:说|问|喊|叫|笑|哄|念|唱|嘀咕|答|回|道|讲)?[：:，,\s]*$/);
+  if (!m) return null;
+  const who = m[1];
+  if (who === '我') return style === 'baby' ? '宝宝' : '我';
+  return who === '你' ? '宝宝' : who;
+}
+
+function extractDirections(text, style) {
+  const actors = [...ROLES, '宝宝', '我', '你'];
+  const actorPat = actors.join('|');
+  const verbPat = DIR_VERBS.join('|');
+  const re = new RegExp(`(${actorPat})[^，。！？!?；;\\n]{0,8}?(?:${verbPat})[^，。！？!?；;\\n]{0,6}?(${actorPat})`, 'g');
+  const norm = a => (a === '你' ? '宝宝' : a === '我' ? (style === 'baby' ? '宝宝' : '家长') : a);
+  const res = [];
+  let m;
+  while ((m = re.exec(text))) {
+    const a = norm(m[1]);
+    const b = norm(m[2]);
+    if (a !== b) res.push({ a, b });
+  }
+  return res;
+}
+
+function extractPeriods(text) {
+  const found = [];
+  const re = new RegExp(PERIOD_WORDS.join('|'), 'g');
+  let m;
+  while ((m = re.exec(text))) {
+    const p = PERIOD_ALIAS[m[0]] || m[0];
+    found.push({ period: p, index: m.index });
+  }
+  return found;
+}
+
+function extractNegs(text) {
+  const set = new Set();
+  let m;
+  NEG_RE.lastIndex = 0;
+  while ((m = NEG_RE.exec(text))) set.add(m[1]);
+  return set;
+}
+
+function contentChars(text) {
+  const chars = (text.match(/[\u4e00-\u9fa5]/g) || []).filter(c => !FUNC_CHARS.has(c));
+  return chars;
+}
+
+function checkSentenceGrounded(sentence, srcCharSet, srcText, allowShort) {
+  const plain = stripQuotes(sentence).trim();
+  if (!plain) return;
+  const chars = contentChars(plain);
+  if (chars.length === 0) return;
+  let hit = 0;
+  let maxUnseenRun = 0;
+  let curUnseen = 0;
+  for (const ch of chars) {
+    if (srcCharSet.has(ch)) {
+      hit++;
+      curUnseen = 0;
+    } else {
+      curUnseen++;
+      if (curUnseen > maxUnseenRun) maxUnseenRun = curUnseen;
+    }
+  }
+  const ratio = hit / chars.length;
+  if (maxUnseenRun >= 4) fail('故事包含无来源依据的新增内容');
+  if (chars.length >= (allowShort ? 2 : 3) && ratio < 0.5) fail('故事包含无来源依据的新句子');
+  if (chars.length >= 2 && hit === 0 && !srcText.includes(plain)) fail('故事内容缺少来源依据');
+}
+
+export function validateFamilyPayload(payload) {
+  if (!isPlainObject(payload) || !hasExactKeys(payload, ['protocol', 'style', 'materials'])) {
+    fail('协议载荷结构不合法');
+  }
+  if (payload.protocol !== PROTOCOL) fail('协议版本不合法');
+  if (!STYLES.has(payload.style)) fail('文风参数不合法');
+  if (!Array.isArray(payload.materials) || payload.materials.length < 1 || payload.materials.length > 10) {
+    fail('素材数量须在1到10条之间');
+  }
+  let totalLen = 0;
+  for (let i = 0; i < payload.materials.length; i++) {
+    const item = payload.materials[i];
+    if (!isPlainObject(item) || !hasExactKeys(item, ['id', 'period', 'text'])) {
+      fail('素材项结构不合法');
+    }
+    if (item.id !== `e${i + 1}`) fail('素材编号须按序从e1递增');
+    if (typeof item.period !== 'string' || !PERIOD_SET.has(item.period)) fail('素材时段不合法');
+    // R81-v2
+    assertPlainText(item.text, '素材文本');
+    if (!safeMaterial(item.text)) throw new Error('素材包含敏感或不允许的内容');
+    if (item.text.length > 1000) fail('单条素材长度超过1000字上限');
+    totalLen += item.text.length;
+  }
+  if (totalLen > 4500) fail('素材总长度超过4500字上限');
+  return payload;
+}
+
+export function safeMaterial(text, babyName) {
+  assertPlainText(text, '素材文本');
+  const norm = text.normalize('NFKC');
+  if (/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/.test(text)) fail('素材包含疑似个人隐私信息，已拒绝外发');
+  if (/(?<!\d)1[3-9](?:[\s-]*\d){9}(?!\d)/.test(norm)) fail('素材包含疑似个人隐私信息，已拒绝外发');
+  if (/(?:省|市|区|县|镇|乡|街道|路|巷|弄|小区|花园|大厦|公寓)[^\s，。；！？]{0,12}(?:\d+号|\d+栋|\d+单元|\d+室|路|街|巷|小区)/.test(norm)) fail('素材包含疑似个人隐私信息，已拒绝外发');
+  if (/(?:医院|门诊|急诊|病历|诊断|处方|发烧|发热|腹泻|呕吐|过敏|湿疹|咳嗽|肺炎|用药|吃药|打针|输液|体温\s*\d)/.test(norm)) fail('素材包含疑似个人隐私信息，已拒绝外发');
+  for (const re of PRIVACY_RES) {
+    if (re.test(norm)) fail('素材包含疑似个人隐私信息，已拒绝外发');
+  }
+  if (HEALTH_RE.test(norm)) fail('素材包含私密健康信息，已拒绝外发');
+  for (const re of INJECT_RES) {
+    if (re.test(norm)) fail('素材包含疑似指令注入内容，已拒绝外发');
+  }
+  let out = text;
+  if (typeof babyName === 'string') {
+    const name = babyName.trim();
+    if (name && name !== '宝宝') {
+      out = out.replace(new RegExp(escapeRe(name), 'gi'), '宝宝');
+    }
+  }
+  return out;
+}
+
+export function validateFamilyStory(payload, story) {
+  validateFamilyPayload(payload);
+  if (!isPlainObject(story) || !hasExactKeys(story, ['title', 'body'])) {
+    fail('故事结构仅允许包含title与body');
+  }
+  assertPlainText(story.title, '标题');
+  assertPlainText(story.body, '正文');
+  const title = story.title.trim();
+  const body = story.body.trim();
+  if (title.length > 48) fail('标题长度不能超过48字');
+  if (body.length > 2600) fail('正文长度不能超过2600字');
+
+  if (!/[\u4e00-\u9fff]/.test(body)) fail('正文缺少有效中文内容');
+  if (!safeMaterial(title) || !safeMaterial(body)) fail('标题或正文包含敏感内容');
+  const srcFull = payload.materials.map(m => `${m.period} ${m.text}`).join('\n');
+  validateFamilyTitle(title, srcFull);
+  const srcPlain = stripQuotes(srcFull);
+  const srcQuotes = extractQuotes(srcFull);
+  const titleClean = title.replace(/[“”"「」『』]/g, '').trim();
+  const titleIsQuote = Boolean(titleClean) && srcQuotes.some(q => (q.inner).includes(titleClean));
+  const storyFull = `${title}\n${body}`;
+  const storyPlain = stripQuotes(titleIsQuote ? body : storyFull);
+  const srcNums = new Set(srcFull.match(/\d+(?:\.\d+)?/g) || []);
+  for (const n of (storyFull.match(/\d+(?:\.\d+)?/g) || [])) {
+    if (!srcNums.has(n)) fail(`出现无依据数字`);
+  }
+  const actRe = /(哭闹|大哭|抽泣|大笑|咯咯笑|微笑|玩球|踢球|拍球|跑步|蹦跳|画画|唱歌|跳舞|摔倒|爬行|哭|笑)/g;
+  for (const m of storyPlain.matchAll(actRe)) {
+    if (!srcPlain.includes(m[1])) fail(`新增未记录动作`);
+  }
+  const opp = [['上','下'],['里','外'],['前','后'],['左','右'],['进','出'],['开','关'],['高','低']];
+  for (const [a, b] of opp) {
+    for (const [x, y] of [[a, b], [b, a]]) {
+      const rx = new RegExp(`([\u4e00-\u9fff]{1,3})${x}|${x}([\u4e00-\u9fff]{1,3})`, 'g');
+      for (const m of storyPlain.matchAll(rx)) {
+        const obj = m[1] || m[2];
+        if (obj && !srcPlain.includes(m[0]) && (srcPlain.includes(obj + y) || srcPlain.includes(y + obj))) {
+          fail(`动作或位置反转`);
+        }
+      }
+    }
+  }
+  if (payload.materials.length > 1) {
+    const toks = payload.materials.map(m => new Set((stripQuotes(m.text).match(/[\u4e00-\u9fff]{2,4}/g) || [])));
+    let lastPos = -1;
+    for (let i = 0; i < payload.materials.length; i++) {
+      const uniq = [...toks[i]].filter(t => toks.every((s, j) => j === i || !s.has(t)));
+      const hit = uniq.map(t => body.indexOf(t)).filter(p => p >= 0).sort((a, b) => a - b)[0];
+      if (uniq.length && hit === undefined) fail(`缺少第${i + 1}段独有内容`);
+      if (hit !== undefined) {
+        if (hit < lastPos) fail('多片段内容顺序错乱');
+        const p = payload.materials[i].period;
+        if (p && body.includes(p)) {
+          const near = body.slice(Math.max(0, hit - 48), hit + 48);
+          if (!near.includes(p)) fail(`时段与片段不就近`);
+        }
+        lastPos = hit;
+      }
+    }
+  }
+  const bodyPlain = stripQuotes(body);
+
+  // 1. 引语逐字、次数、顺序、标题引用及对白归属校验
+  const bodyQuotes = extractQuotes(body);
+  const titleQuotes = extractQuotes(title);
+  if (bodyQuotes.length !== srcQuotes.length) fail('正文中文引语数量与来源不一致');
+  const srcQuoteRawSet = new Set(srcQuotes.map(q => q.raw));
+  for (const tq of titleQuotes) {
+    if (!srcQuoteRawSet.has(tq.raw)) fail('标题引用内容与来源引语不一致');
+  }
+  for (let i = 0; i < srcQuotes.length; i++) {
+    if (bodyQuotes[i].raw !== srcQuotes[i].raw) fail('正文中文引语须逐字保留原文含标点与顺序');
+    const srcSpk = speakerBefore(srcFull, srcQuotes[i].index, payload.style);
+    const bodySpk = speakerBefore(body, bodyQuotes[i].index, payload.style);
+    if (srcSpk && bodySpk && srcSpk !== bodySpk && !(payload.style === 'parent' && ((srcSpk === '我' && (bodySpk === '妈妈' || bodySpk === '爸爸')) || (bodySpk === '我' && (srcSpk === '妈妈' || srcSpk === '爸爸'))))) {
+      fail('对白归属与来源不一致');
+    }
+  }
+
+  // 2. 时段合法性与顺序校验
+  const allowedPeriods = new Set();
+  const srcPeriodSeq = [];
+  for (const m of payload.materials) {
+    if (m.period !== '当日') {
+      allowedPeriods.add(m.period);
+      if (srcPeriodSeq[srcPeriodSeq.length - 1] !== m.period) srcPeriodSeq.push(m.period);
+    }
+    for (const p of extractPeriods(m.text)) {
+      allowedPeriods.add(p.period);
+      if (srcPeriodSeq[srcPeriodSeq.length - 1] !== p.period) srcPeriodSeq.push(p.period);
+    }
+  }
+  const storyPeriods = extractPeriods(storyPlain);
+  for (const sp of storyPeriods) {
+    if (!allowedPeriods.has(sp.period)) fail('故事包含来源未记录的时段');
+  }
+  if (srcPeriodSeq.length > 1) {
+    const bodyPeriods = extractPeriods(bodyPlain);
+    let lastRank = -1;
+    for (const bp of bodyPeriods) {
+      const rank = srcPeriodSeq.indexOf(bp.period);
+      if (rank !== -1) {
+        if (rank < lastRank) fail('故事时段顺序与来源不一致');
+        lastRank = rank;
+      }
+    }
+  }
+
+  // 3. 数字与中文量词校验
+  const srcQuants = new Set(extractQuants(srcFull));
+  for (const q of extractQuants(storyFull)) {
+    if (!srcQuants.has(q)) fail('故事包含来源未记录的数字或量词');
+  }
+
+  // 4. 家庭角色校验
+  for (const role of ROLES) {
+    if (storyPlain.includes(role) && !srcFull.includes(role)) {
+      fail('故事包含来源未出现的家庭角色');
+    }
+  }
+
+  // 5. 否定、第一次、因果与未记情绪校验
+  const srcNegs = extractNegs(srcPlain);
+  const storyNegs = extractNegs(storyPlain);
+  if (srcNegs.size === 0 && storyNegs.size > 0) fail('故事新增了来源未记录的否定表述');
+  if (srcNegs.size > 0 && storyNegs.size === 0) fail('故事遗漏了来源中的否定事实');
+  for (const n of storyNegs) {
+    if (![...srcNegs].some(s => s[0] === n[0] || srcPlain.includes(n))) {
+      fail('故事否定对象与来源不一致');
+    }
+  }
+  for (const w of FIRST_WORDS) {
+    if (storyPlain.includes(w) && !FIRST_WORDS.some(sw => srcPlain.includes(sw))) {
+      fail('故事包含来源未记录的首次或里程碑断言');
+    }
+  }
+  for (const w of CAUSAL_WORDS) {
+    if (storyPlain.includes(w) && !CAUSAL_WORDS.some(sw => srcPlain.includes(sw))) {
+      fail('故事包含来源未记录的因果推断');
+    }
+  }
+  for (const emo of EMOTION_WORDS) {
+    if (storyPlain.includes(emo) && !srcPlain.includes(emo) && !srcPlain.includes(emo[0])) {
+      fail('故事包含来源未记录的情绪或状态');
+    }
+  }
+
+  // 6. 主体动作/物件方向及多片段顺序校验
+  const srcDirs = extractDirections(srcPlain, payload.style);
+  const storyDirs = extractDirections(storyPlain, payload.style);
+  for (const sd of storyDirs) {
+    const exact = srcDirs.some(d => d.a === sd.a && d.b === sd.b);
+    const rev = srcDirs.some(d => d.a === sd.b && d.b === sd.a);
+    if (rev && !exact) fail('故事中互动主体方向与来源相反');
+  }
+  if (payload.materials.length > 1) {
+    let prevPos = -1;
+    for (const m of payload.materials) {
+      const tokens = contentChars(stripQuotes(m.text));
+      let pos = -1;
+      for (let i = 0; i < tokens.length - 1; i++) {
+        const bg = tokens[i] + tokens[i + 1];
+        const idx = body.indexOf(bg);
+        if (idx !== -1) { pos = idx; break; }
+      }
+      if (pos !== -1) {
+        if (prevPos !== -1 && pos + 20 < prevPos) fail('多片段叙事顺序与来源时间线倒置');
+        if (pos > prevPos) prevPos = pos;
+      }
+    }
+  }
+
+  // 7. 标题与正文逐句来源依据校验
+  const srcCharSet = new Set(contentChars(srcFull));
+  for (const p of allowedPeriods) {
+    for (const ch of p) srcCharSet.add(ch);
+  }
+  checkSentenceGrounded(title, srcCharSet, srcFull, true);
+  const sentences = body.split(/[。！？!?；;\n]+/).map(s => s.trim()).filter(Boolean);
+  for (const s of sentences) {
+    checkSentenceGrounded(s, srcCharSet, srcFull, false);
+  }
+
+  verifyEventEvidence(payload,title,body);
+  verifyDirectObjects(payload,body);
+  return { title, body };
+}
+
+// R82 scope: src/features/diary/family.js
+
+const SPATIAL_LOC_ALIAS = {
+  上面: '上', 上边: '上', 上头: '上', 顶上: '上', 顶部: '上', 上: '上',
+  下面: '下', 下边: '下', 下头: '下', 底下: '下', 底部: '下', 下: '下',
+  里面: '里', 里边: '里', 里头: '里', 中间: '里', 内部: '里', 里: '里', 内: '里',
+  外面: '外', 外边: '外', 外头: '外', 外: '外',
+  左边: '左', 左侧: '左', 左面: '左', 左: '左',
+  右边: '右', 右侧: '右', 右面: '右', 右: '右',
+  前面: '前', 前边: '前', 前头: '前', 前方: '前', 前: '前',
+  后面: '后', 后边: '后', 后头: '后', 后方: '后', 后: '后',
+  旁边: '旁', 旁侧: '旁', 边上: '旁', 旁: '旁'
+};
+const SPATIAL_LOC_PAT = Object.keys(SPATIAL_LOC_ALIAS).sort((a, b) => b.length - a.length).join('|');
+const SPATIAL_VERB_PAT = '放|摆|叠|搭|堆|塞|装|收|藏|贴|插|挂|挪|移|搁|压|靠|垫|铺|盖|扣|套|夹';
+const EVENT_REFLECT_RE = /(?:希望|愿|觉得|感觉|仿佛|好像|像极了|真可爱|真棒|真厉害|真暖心|真开心|真高兴|这一天|今天真是|记录下|记下来|留作纪念|慢慢长大|是不是|难道|大概|也许|或许|可能|想起来|回想|每次|总是)/;
+const EVENT_VERB_LIST = [
+  '递给', '交给', '送给', '喂给', '拿给', '塞给', '分给',
+  '翻身', '抬头', '鼓掌', '招手', '点头', '摇头', '伸手', '挥手', '拍手',
+  '走', '爬', '站', '坐', '迈', '跑', '跳', '蹲', '扶', '摔', '跌', '滚', '晃', '摇', '挥', '拍', '举', '抓', '拿', '捏', '捡', '扔', '丢', '推', '拉', '按', '敲', '打', '踢', '踩', '摸', '指',
+  '喝', '吃', '啃', '咬', '吸', '咽', '吐', '睡', '醒', '拉', '尿', '洗', '擦', '换', '穿', '脱', '刷', '剪',
+  '递', '交', '送', '喂', '抱', '哄', '亲', '吻', '逗', '陪', '帮', '教', '看', '读', '听', '唱', '念', '喊', '叫', '笑', '哭',
+  '玩', '搭', '拼', '摆', '放', '叠', '堆', '塞', '装', '收', '藏', '贴', '插', '挂', '画', '写', '涂', '翻', '开', '关', '倒', '盛'
+];
+const EVENT_VERB_PAT = EVENT_VERB_LIST.join('|');
+const EVENT_GENERIC_VERBS = new Set(['放', '拿', '看', '叫', '喊', '开', '关', '弄', '做', '玩']);
+const EVENT_SELF_VERBS = new Set(['翻身', '抬头', '鼓掌', '招手', '点头', '摇头', '伸手', '挥手', '拍手', '笑', '哭', '醒', '睡']);
+const REPEAT_NUM_MAP = { 一: 1, 两: 2, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+
+function normSpatialEntity(raw) {
+  let s = String(raw || '').trim();
+  const actorPat = [...ROLES, '宝宝', '小家伙', '宝贝', '孩子', '我', '你', '他', '她', '它', '自己'].join('|');
+  s = s.replace(new RegExp(`^(?:${actorPat})`), '');
+  s = s.replace(/^(?:凌晨|早上|早晨|清晨|上午|中午|午间|下午|午后|傍晚|黄昏|晚上|夜晚|夜里|深夜|半夜|今天|当日)+/, '');
+  s = s.replace(/^(?:又|再|还|也|都|就|才|刚|刚刚|正|正在|先|然后|接着|后来|随后|轻轻地?|慢慢地?|小心地?|顺手|主动|把|将|给|从|往|向|朝)+/, '');
+  s = s.replace(/^(?:这|那|一|两|几|半)(?:个|块|只|把|根|张|颗|片|本|双|件|条|杯|碗|盘|盒|袋|瓶|堆|摞)(?=.+)/, '');
+  s = s.replace(/(?:的|了|着|过|呢|呀|啊|啦|吧)+$/, '');
+  s = s.replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
+  return s;
+}
+
+function sameSpatialEntity(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a.length >= 2 && b.includes(a)) return true;
+  if (b.length >= 2 && a.includes(b)) return true;
+  return false;
+}
+
+function extractSpatialRelations(text) {
+  const plain = stripQuotes(String(text || ''));
+  const clauses = plain.split(/[，,。！？!?；;\n、]+/).map(s => s.trim()).filter(Boolean);
+  const res = [];
+  const reBaLoc = new RegExp(`(?:把|将)([^把将在到进入]{1,14}?)(?:轻轻地?|慢慢地?|小心地?|顺手|又|再|还|都|也){0,3}(?:${SPATIAL_VERB_PAT})(?:了|着|好|稳|回|进|入|上|下|到|在){0,2}(?:在|到|进|入)?([^，。！？!?；;\\n]{1,14}?)(?:的)?(${SPATIAL_LOC_PAT})(?![\\u4e00-\\u9fa5])`, 'g');
+  const reBaIn = new RegExp(`(?:把|将)([^把将在到进入]{1,14}?)(?:轻轻地?|慢慢地?|小心地?|顺手|又|再|还|都|也){0,3}(?:${SPATIAL_VERB_PAT})(?:了|着|好|稳)?(?:进|入)([^，。！？!?；;\\n]{1,14}?)(?=$|[，。！？!?；;\\n])`, 'g');
+  const reNoBa = new RegExp(`(?:${SPATIAL_VERB_PAT})(?:了|着|好)?([^在到进入]{1,12}?)(?:在|到|进|入)([^，。！？!?；;\\n]{1,14}?)(?:的)?(${SPATIAL_LOC_PAT})(?![\\u4e00-\\u9fa5])`, 'g');
+  const reZai = new RegExp(`([^在]{1,12}?)在([^，。！？!?；;\\n]{1,14}?)(?:的)?(${SPATIAL_LOC_PAT})(?![\\u4e00-\\u9fa5])`, 'g');
+  const reExist = new RegExp(`([^，。！？!?；;\\n]{1,12}?)(?:的)?(${SPATIAL_LOC_PAT})(?:${SPATIAL_VERB_PAT})(?:着|了|有)([^，。！？!?；;\\n]{1,12})`, 'g');
+
+  const pushRel = (rawObj, rawRef, rawLoc) => {
+    const obj = normSpatialEntity(rawObj);
+    const ref = normSpatialEntity(rawRef);
+    const loc = SPATIAL_LOC_ALIAS[rawLoc] || rawLoc;
+    if (!obj || !ref || !loc || obj === ref) return;
+    if (res.some(r => r.obj === obj && r.ref === ref && r.loc === loc)) return;
+    res.push({ obj, ref, loc });
+  };
+
+  for (const clause of clauses) {
+    let matched = false;
+    let m;
+    reBaLoc.lastIndex = 0;
+    while ((m = reBaLoc.exec(clause))) {
+      pushRel(m[1], m[2], m[3]);
+      matched = true;
+    }
+    if (!matched) {
+      reBaIn.lastIndex = 0;
+      while ((m = reBaIn.exec(clause))) {
+        pushRel(m[1], m[2], '里');
+        matched = true;
+      }
+    }
+    if (!matched) {
+      reNoBa.lastIndex = 0;
+      while ((m = reNoBa.exec(clause))) {
+        pushRel(m[1], m[2], m[3]);
+        matched = true;
+      }
+    }
+    if (!matched) {
+      reExist.lastIndex = 0;
+      while ((m = reExist.exec(clause))) {
+        pushRel(m[3], m[1], m[2]);
+        matched = true;
+      }
+    }
+    if (!matched) {
+      reZai.lastIndex = 0;
+      while ((m = reZai.exec(clause))) {
+        pushRel(m[1], m[2], m[3]);
+      }
+    }
+  }
+  return res;
+}
+
+function checkSpatialEvidence(payload, title, body) {
+  const srcRels = [];
+  for (let i = 0; i < payload.materials.length; i++) {
+    const rels = extractSpatialRelations(payload.materials[i].text);
+    for (const r of rels) srcRels.push({ ...r, matIdx: i });
+  }
+  const extractPlacePairs = text => {
+    const out = [];
+    const re = /(?:把|将)([^，。！？、；：,\.!?;:\s把将]{1,12}?)(?:轻轻地?|慢慢地?|小心地?|顺手|又|再|还|也)?(?:放|摆|塞|装|倒|盛|插|挂|贴|靠|铺|盖|扔|丢|搁|置|收)(?:在|到|进|入|回)([^，。！？、；：,\.!?;:\s]{1,12}?)(上|下|里|中|内|边|旁|前|后|外|间)?(?=[，。！？、；：,\.!?;:\s]|$)/g;
+    let m;
+    while ((m = re.exec(String(text || ''))) !== null) {
+      const obj = normSpatialEntity(m[1]);
+      const ref = normSpatialEntity(m[2]);
+      const loc = SPATIAL_LOC_ALIAS[m[3] || ''] || (m[3] || '');
+      if (obj && ref && loc && obj !== ref) out.push({ obj, ref, loc });
+    }
+    return out;
+  };
+  const srcPairs = payload.materials.flatMap((m, matIdx) => extractPlacePairs(m.text).map(r => ({ ...r, matIdx })));
+  if (srcRels.length === 0 && srcPairs.length === 0) return;
+  const storyPairs = [...extractPlacePairs(title), ...extractPlacePairs(body)];
+  for (const sr of storyPairs) {
+    if (srcPairs.some(s => sameSpatialEntity(sr.obj, s.obj) && sameSpatialEntity(sr.ref, s.ref) && sr.loc === s.loc)) continue;
+    if (srcPairs.some(s => sameSpatialEntity(sr.obj, s.ref) && sameSpatialEntity(sr.ref, s.obj))) fail('故事中物体与参照物位置颠倒');
+    if (srcPairs.some(s => sameSpatialEntity(sr.obj, s.obj) && sameSpatialEntity(sr.ref, s.ref) && sr.loc !== s.loc)) fail('故事中物体相对方位与来源不符');
+  }
+
+  const storyRels = [
+    ...extractSpatialRelations(title),
+    ...extractSpatialRelations(body)
+  ];
+  for (const sr of storyRels) {
+    const exact = srcRels.some(s => sameSpatialEntity(sr.obj, s.obj) && sameSpatialEntity(sr.ref, s.ref) && sr.loc === s.loc);
+    if (exact) continue;
+
+    const reversed = srcRels.some(s => sameSpatialEntity(sr.obj, s.ref) && sameSpatialEntity(sr.ref, s.obj));
+    if (reversed) fail('故事中物体与参照物位置颠倒');
+
+    const wrongLoc = srcRels.some(s => sameSpatialEntity(sr.obj, s.obj) && sameSpatialEntity(sr.ref, s.ref) && sr.loc !== s.loc);
+    if (wrongLoc) fail('故事中物体相对方位与来源不符');
+
+    const objMats = new Set(srcRels.filter(s => sameSpatialEntity(sr.obj, s.obj) || sameSpatialEntity(sr.obj, s.ref)).map(s => s.matIdx));
+    const refMats = new Set(srcRels.filter(s => sameSpatialEntity(sr.ref, s.ref) || sameSpatialEntity(sr.ref, s.obj)).map(s => s.matIdx));
+    if (objMats.size > 0 && refMats.size > 0) {
+      let sameMat = false;
+      for (const idx of objMats) {
+        if (refMats.has(idx)) sameMat = true;
+      }
+      if (!sameMat) fail('故事中多个片段的物体与参照物发生对调');
+    }
+  }
+}
+
+function normEventActor(raw, style, lastActor) {
+  if (!raw) return lastActor || '宝宝';
+  if (raw === '你' || raw === '宝宝' || raw === '小家伙' || raw === '宝贝' || raw === '孩子') return '宝宝';
+  if (raw === '我') return style === 'baby' ? '宝宝' : '家长';
+  if (raw === '他' || raw === '她') return lastActor || '宝宝';
+  return raw;
+}
+
+function normEventVerb(v) {
+  if (v === '挥手') return '挥';
+  if (v === '拍手') return '拍';
+  if (v.length === 2 && v.endsWith('给')) return v[0];
+  return v;
+}
+
+function extractRepeatCount(clause) {
+  const m = clause.match(/(\d+|[一两二三四五六七八九])(?:次|回|遍|趟)/);
+  if (!m) return 1;
+  const n = /^\d+$/.test(m[1]) ? parseInt(m[1], 10) : (REPEAT_NUM_MAP[m[1]] || 1);
+  return n > 1 ? n : 1;
+}
+
+function extractEventsFromText(text, style, isStory) {
+  const plain = stripQuotes(String(text || ''));
+  const sentences = plain.split(/[。！？!?；;\n]+/);
+  const delims = plain.match(/[。！？!?；;\n]+/g) || [];
+  const actorPat = [...ROLES, '宝宝', '小家伙', '宝贝', '孩子', '我', '你', '他', '她'].join('|');
+  const reLeadActor = new RegExp(`^(${actorPat})`);
+  const reTarget = new RegExp(`(?:给|向|朝|冲|对|跟|和)(${actorPat})`);
+  const reBa = new RegExp(`(?:把|将)([^把将]{1,10}?)(?:轻轻地?|慢慢地?|小心地?|又|再|还|都|也){0,3}(${EVENT_VERB_PAT})`);
+  const reRedup = new RegExp(`(${EVENT_VERB_PAT})(?:了|一)?\\1`);
+  const reVerb = new RegExp(`(${EVENT_VERB_PAT})`);
+
+  const events = [];
+  let lastActor = '宝宝';
+
+  for (let si = 0; si < sentences.length; si++) {
+    const sent = sentences[si].trim();
+    const delim = delims[si] || '';
+    if (!sent) continue;
+    if (isStory && (delim.includes('？') || delim.includes('?') || EVENT_REFLECT_RE.test(sent))) continue;
+
+    const clauses = sent.split(/[，,、]+/).map(c => c.trim()).filter(Boolean);
+    for (const rawClause of clauses) {
+      if (isStory && EVENT_REFLECT_RE.test(rawClause)) continue;
+      let c = rawClause.replace(/^(?:凌晨|早上|早晨|清晨|上午|中午|午间|下午|午后|傍晚|黄昏|晚上|夜晚|夜里|深夜|半夜|今天|当日|刚才|随后|接着|然后|后来|之后|先)+/, '');
+      c = c.replace(/^(?:又|再|还|也|都|就|才|刚|刚刚|正|正在|一边|轻轻地?|慢慢地?|开心地?|高兴地?|笑着|顺手|主动|自己|突然|忽然)+/, '');
+
+      const am = c.match(reLeadActor);
+      let actor = lastActor;
+      if (am) {
+        actor = normEventActor(am[1], style, lastActor);
+        lastActor = actor;
+        c = c.slice(am[1].length);
+      }
+
+      const tm = c.match(reTarget);
+      let target = tm ? normEventActor(tm[1], style, lastActor) : '';
+
+      let verb = '';
+      let obj = '';
+      const bm = c.match(reBa);
+      if (bm) {
+        obj = bm[1];
+        verb = bm[2];
+      } else {
+        const rm = c.match(reRedup);
+        const vm = rm || c.match(reVerb);
+        if (vm) {
+          verb = vm[1];
+          const after = c.slice(vm.index + vm[0].length);
+          obj = after;
+        }
+      }
+      if (!verb) continue;
+
+      if (verb === '挥手') obj = '手';
+      else if (verb === '拍手') obj = '手';
+      verb = normEventVerb(verb);
+      const timeSlotM = sent.match(/(凌晨|早上|早晨|清晨|上午|中午|午间|下午|午后|傍晚|黄昏|晚上|夜晚|夜里|深夜|半夜|\d{1,2}[:：点时]\d{0,2})/);
+      const timeSlot = timeSlotM ? timeSlotM[1] : '';
+
+      if (target) obj = obj.replace(reTarget, '');
+      obj = obj.replace(/^(?:了|着|过|完|好|起|来|去|下|上|出|进|回|到|在|一下|一会儿|一会|几下)+/, '');
+      obj = obj.replace(/(?:了|着|过|呢|呀|啊|啦|吧|一下|一会儿|一会)+$/, '');
+      obj = obj.replace(/(\d+|[一两二三四五六七八九])(?:次|回|遍|趟)/g, '');
+      obj = obj.replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '').slice(0, 8);
+
+      if (isStory && (!obj || !target)) {
+        const prev = [...events].reverse().find(e =>
+          e.actor === actor && e.verb === verb &&
+          (!obj || !e.obj || sameSpatialEntity(e.obj, obj)) &&
+          (!target || !e.target || e.target === target) &&
+          !(timeSlot && e.timeSlot && timeSlot !== e.timeSlot)
+        );
+        if (prev) {
+          if (!obj) obj = prev.obj;
+          if (!target) target = prev.target;
+        }
+      }
+
+      if (!obj && !target && (EVENT_GENERIC_VERBS.has(verb) || !EVENT_SELF_VERBS.has(verb))) continue;
+      events.push({ actor, verb, obj, target, timeSlot, count: extractRepeatCount(rawClause) });
+    }
+  }
+  return events;
+}
+
+function checkEventRepetition(payload, body) {
+  const srcPool = [];
+  for (const m of payload.materials) {
+    const evs = extractEventsFromText(m.text, payload.style, false);
+    for (const ev of evs) {
+      const existing = srcPool.find(p => p.actor === ev.actor && p.verb === ev.verb && p.target === ev.target && (p.obj === ev.obj || (p.obj && ev.obj && sameSpatialEntity(p.obj, ev.obj))));
+      if (existing) existing.remaining += ev.count;
+      else srcPool.push({ ...ev, remaining: ev.count, used: 0 });
+    }
+  }
+
+  const bodyEvents = extractEventsFromText(body, payload.style, true);
+  const unmatched = new Map();
+
+  for (const ev of bodyEvents) {
+    const match = srcPool.find(p => p.actor === ev.actor && p.verb === ev.verb && p.target === ev.target && (p.obj === ev.obj || (p.obj && ev.obj && sameSpatialEntity(p.obj, ev.obj))));
+    if (match) {
+      if (match.remaining < ev.count) fail('故事中同一事件重复次数超过来源记录');
+      match.remaining -= ev.count;
+      match.used += ev.count;
+    } else {
+      const key = `${ev.actor}|${ev.verb}|${ev.obj}|${ev.target}`;
+      const next = (unmatched.get(key) || 0) + ev.count;
+      unmatched.set(key, next);
+      if (next > 1) fail('故事中同一事件重复次数超过来源记录');
+    }
+  }
+}
+
+function verifyEventEvidence(payload, title, body) {
+  if (!payload || !Array.isArray(payload.materials)) return;
+  checkSpatialEvidence(payload, title, body);
+  checkEventRepetition(payload, body);
+}
+
+// R82 src/features/diary/family.js - verifyDirectObjects
+function verifyDirectObjects(payload,body) {
+  const srcText = (payload && Array.isArray(payload.materials) ? payload.materials : [])
+    .map(m => stripQuotes(String((m && m.text) || ''))).join('。');
+  const bodyText = stripQuotes(String(body || ''));
+  if (!srcText || !bodyText) return;
+
+  const VERB_RE = /(拿|抓|咬|捡|抱|推|拎|翻|拍|敲|指|握|捧|端|举|扯|拽|拉|摸|啃|叼|捏)(?:起|住|开|着|了(?:一[口下个只块根把张本条])?)(?:一[口下个只块根把张本条])?([^，。！？、；：,\.!?;:\s]{1,14})/g;
+  const STOP_RE = /[地得在到向往给把被去来又再就才还也却并和跟与里上下中边旁前后走跑看笑哭说喊晃摇甩扔丢放递喂吃喝玩听问坐站躺趴]/;
+  const LEAD_RE = /^(?:那|这)?(?:一|两|半|几)?(?:个|只|块|口|根|把|张|本|条|片|颗|粒|盒|瓶|碗|杯|双|对|件|辆|架|朵|串)?(?:小|大)?/;
+  const SKIP_RE = /^(?:它|他|她|我|你|这|那|什么|东西|一下|一会|自己|大家|空气|手|脚)/;
+
+  const cleanObj = raw => {
+    let s = raw.split(STOP_RE)[0];
+    if (s.includes('的')) {
+      const parts = s.split('的');
+      s = parts[parts.length - 1];
+    }
+    s = s.replace(LEAD_RE, '').replace(/[了着过呀呢吧啊]+$/, '');
+    if (s.length < 2 || s.length > 6 || SKIP_RE.test(s)) return '';
+    return s;
+  };
+
+  const extract = text => {
+    const map = new Map();
+    VERB_RE.lastIndex = 0;
+    let m;
+    while ((m = VERB_RE.exec(text)) !== null) {
+      const obj = cleanObj(m[2]);
+      if (!obj) continue;
+      if (!map.has(m[1])) map.set(m[1], new Set());
+      map.get(m[1]).add(obj);
+    }
+    return map;
+  };
+
+  const sameObj = (a, b) => {
+    if (a === b || a.includes(b) || b.includes(a)) return true;
+    for (let i = 0; i <= a.length - 2; i++) {
+      if (b.includes(a.slice(i, i + 2))) return true;
+    }
+    return false;
+  };
+
+  const srcMap = extract(srcText);
+  const bodyMap = extract(bodyText);
+  for (const [verb, objs] of bodyMap.entries()) {
+    const allowed = srcMap.get(verb);
+    if (!allowed || allowed.size === 0) continue;
+    for (const obj of objs) {
+      let ok = false;
+      for (const sObj of allowed) {
+        if (sameObj(obj, sObj)) { ok = true; break; }
+      }
+      if (!ok) fail(`动宾物件与来源不符：${verb}→${obj}`);
+    }
+  }
+}
