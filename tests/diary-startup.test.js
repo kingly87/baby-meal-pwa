@@ -8,9 +8,9 @@ test('diary family.js avoids regex lookbehind for Safari compatibility', () => {
   assert.match(src, /const TIME_RE = \/\(\?:\^\|\\D\)\(\[01\]\?\\d\|2\[0-3\]\)\\s\*\[:：\]\\s\*\(\[0-5\]\\d\)\(\?!\\d\)\/g;/);
 });
 
-test('service-worker.js uses r84 and reload cache mode on install', () => {
+test('service-worker.js uses r85 and reload cache mode on install', () => {
   const sw = readFileSync(new URL('../service-worker.js', import.meta.url), 'utf8');
-  assert.match(sw, /CACHE_NAME='baby-growth-v1-20260720-r84'/);
+  assert.match(sw, /CACHE_NAME='baby-growth-v1-20260720-r85'/);
   assert.match(sw, /new Request\(url,\{cache:['"]reload['"]\}\)/);
 });
 

@@ -189,11 +189,28 @@ function extractPeriods(text) {
   return found;
 }
 
+function normNegDegree(text) {
+  return String(text || '').replace(/不(?:太|怎么|很)/g, '不');
+}
+function normOrderText(text) {
+  return normNegDegree(stripQuotes(text))
+    .replace(/清晨|早晨|早上|上午|中午|午后|下午|傍晚|晚上|夜间|深夜|今天|时候|我们|你们|他们|她们|非常|特别|十分|有点|有些/g, '')
+    .replace(/[我你他她它的了着过在是有和跟也都就还又很太挺真]/g, '');
+}
+function orderBigrams(text) {
+  const set = new Set();
+  const runs = normOrderText(text).match(/[\u4e00-\u9fff]{2,}/g) || [];
+  for (const run of runs) {
+    for (let i = 0; i < run.length - 1; i++) set.add(run.slice(i, i + 2));
+  }
+  return set;
+}
 function extractNegs(text) {
   const set = new Set();
+  const norm = normNegDegree(text);
   let m;
   NEG_RE.lastIndex = 0;
-  while ((m = NEG_RE.exec(text))) set.add(m[1]);
+  while ((m = NEG_RE.exec(norm))) set.add(m[1]);
   return set;
 }
 
@@ -237,7 +254,8 @@ export function validateFamilyPayload(payload) {
   let totalLen = 0;
   for (let i = 0; i < payload.materials.length; i++) {
     const item = payload.materials[i];
-    if (!isPlainObject(item) || !hasExactKeys(item, ['id', 'period', 'text'])) {
+    const validKeys = isPlainObject(item) && (hasExactKeys(item, ['id', 'period', 'text']) || (hasExactKeys(item, ['id', 'period', 'text', 'background']) && item.background === true));
+    if (!validKeys) {
       fail('素材项结构不合法');
     }
     if (item.id !== `e${i + 1}`) fail('素材编号须按序从e1递增');
@@ -248,6 +266,7 @@ export function validateFamilyPayload(payload) {
     if (item.text.length > 1000) fail('单条素材长度超过1000字上限');
     totalLen += item.text.length;
   }
+  if (!payload.materials.some(item => item.background !== true)) fail('至少须包含一条主线素材');
   if (totalLen > 4500) fail('素材总长度超过4500字上限');
   return payload;
 }
@@ -289,7 +308,7 @@ export function validateFamilyStory(payload, story) {
   if (body.length > 2600) fail('正文长度不能超过2600字');
 
   if (!/[\u4e00-\u9fff]/.test(body)) fail('正文缺少有效中文内容');
-  if (!safeMaterial(title) || !safeMaterial(body)) fail('标题或正文包含敏感内容');
+  if (!safeMaterial(title) || !safeMaterial(body)) throw Object.assign(new Error('标题或正文包含敏感内容'), { code: 'privacy_check' });
   const srcFull = payload.materials.map(m => `${m.period} ${m.text}`).join('\n');
   validateFamilyTitle(title, srcFull);
   const srcPlain = stripQuotes(srcFull);
@@ -318,19 +337,26 @@ export function validateFamilyStory(payload, story) {
       }
     }
   }
-  if (payload.materials.length > 1) {
-    const toks = payload.materials.map(m => new Set((stripQuotes(m.text).match(/[\u4e00-\u9fff]{2,4}/g) || [])));
+  const mainMaterials = payload.materials.filter(m => m.background !== true);
+  if (!mainMaterials.length) fail('缺少主线素材');
+  if (mainMaterials.length >= 1) {
+    const normBody = normOrderText(body);
+    const toks = mainMaterials.map(m => orderBigrams(m.text));
     let lastPos = -1;
-    for (let i = 0; i < payload.materials.length; i++) {
-      const uniq = [...toks[i]].filter(t => toks.every((s, j) => j === i || !s.has(t)));
-      const hit = uniq.map(t => body.indexOf(t)).filter(p => p >= 0).sort((a, b) => a - b)[0];
-      if (uniq.length && hit === undefined) fail(`缺少第${i + 1}段独有内容`);
-      if (hit !== undefined) {
+    for (let i = 0; i < mainMaterials.length; i++) {
+      const uniqRaw = mainMaterials.length > 1 ? [...toks[i]].filter(t => toks.every((s, j) => j === i || !s.has(t))) : [...toks[i]];
+      const uniq = uniqRaw.length ? uniqRaw : [...toks[i]];
+      const hit = uniq.map(t => normBody.indexOf(t)).filter(p => p >= 0).sort((a, b) => a - b)[0];
+      if (uniq.length && hit === undefined) fail(mainMaterials.length > 1 ? `缺少第${i + 1}段独有内容` : '正文缺少主线内容');
+      if (mainMaterials.length > 1 && hit !== undefined) {
         if (hit < lastPos) fail('多片段内容顺序错乱');
-        const p = payload.materials[i].period;
+        const p = mainMaterials[i].period;
         if (p && body.includes(p)) {
-          const near = body.slice(Math.max(0, hit - 48), hit + 48);
-          if (!near.includes(p)) fail(`时段与片段不就近`);
+          const rawHit = uniq.map(t => body.indexOf(t)).filter(pos => pos >= 0).sort((a, b) => a - b)[0];
+          if (rawHit !== undefined) {
+            const near = body.slice(Math.max(0, rawHit - 48), rawHit + 48);
+            if (!near.includes(p)) fail(`时段与片段不就近`);
+          }
         }
         lastPos = hit;
       }
@@ -384,10 +410,55 @@ export function validateFamilyStory(payload, story) {
     }
   }
 
-  // 3. 数字与中文量词校验
+  // 3. 数字与中文量词校验（含数值与时段绑定，禁止跨时段互换）
   const srcQuants = new Set(extractQuants(srcFull));
   for (const q of extractQuants(storyFull)) {
     if (!srcQuants.has(q)) fail('故事包含来源未记录的数字或量词');
+  }
+  const quantPeriods = new Map();
+  for (const m of payload.materials) {
+    const mQuants = extractQuants(m.text);
+    if (!mQuants.length) continue;
+    const mPeriods = new Set();
+    if (m.period && m.period !== '当日') mPeriods.add(m.period);
+    for (const p of extractPeriods(m.text)) mPeriods.add(p.period);
+    if (!mPeriods.size) mPeriods.add('当日');
+    for (const q of mQuants) {
+      if (!quantPeriods.has(q)) quantPeriods.set(q, new Set());
+      const bucket = quantPeriods.get(q);
+      for (const p of mPeriods) bucket.add(p);
+    }
+  }
+  for (const seg of [title, ...body.split(/[。！？!?；;\n]+/)]) {
+    const trimmed = seg.trim();
+    if (!trimmed) continue;
+    const tokens = [];
+    for (const p of extractPeriods(trimmed)) {
+      tokens.push({ index: p.index, kind: 'period', period: p.period });
+    }
+    let m;
+    TIME_RE.lastIndex = 0;
+    while ((m = TIME_RE.exec(trimmed))) {
+      tokens.push({ index: m.index, kind: 'quant', quant: `time:${Number(m[1])}:${Number(m[2])}` });
+    }
+    QUANT_RE.lastIndex = 0;
+    while ((m = QUANT_RE.exec(trimmed))) {
+      if (IGNORE_QUANT_RE.test(m[0])) continue;
+      const val = zhToNum(m[1]) + (m[2] === '点半' ? 0.5 : 0);
+      tokens.push({ index: m.index, kind: 'quant', quant: `q:${unitKind(m[2])}:${val}` });
+    }
+    tokens.sort((a, b) => a.index - b.index || (a.kind === 'period' ? -1 : 1));
+    let activePeriod = null;
+    for (const tok of tokens) {
+      if (tok.kind === 'period') {
+        activePeriod = tok.period;
+      } else if (activePeriod) {
+        const allowed = quantPeriods.get(tok.quant);
+        if (allowed && !allowed.has('当日') && !allowed.has(activePeriod)) {
+          fail('故事中数值与时段不匹配');
+        }
+      }
+    }
   }
 
   // 4. 家庭角色校验
@@ -398,12 +469,19 @@ export function validateFamilyStory(payload, story) {
   }
 
   // 5. 否定、第一次、因果与未记情绪校验
+  const srcPlainNorm = normNegDegree(srcPlain);
   const srcNegs = extractNegs(srcPlain);
   const storyNegs = extractNegs(storyPlain);
+  const bodyNegs = extractNegs(bodyPlain);
   if (srcNegs.size === 0 && storyNegs.size > 0) fail('故事新增了来源未记录的否定表述');
-  if (srcNegs.size > 0 && storyNegs.size === 0) fail('故事遗漏了来源中的否定事实');
+  if (srcNegs.size > 0 && (storyNegs.size === 0 || bodyNegs.size === 0)) fail('故事遗漏了来源中的否定事实');
+  for (const s of srcNegs) {
+    if (![...bodyNegs].some(n => n[0] === s[0] || s.includes(n) || n.includes(s))) {
+      fail('故事正文遗漏了来源中的否定核心');
+    }
+  }
   for (const n of storyNegs) {
-    if (![...srcNegs].some(s => s[0] === n[0] || srcPlain.includes(n))) {
+    if (![...srcNegs].some(s => s[0] === n[0] || srcPlainNorm.includes(n))) {
       fail('故事否定对象与来源不一致');
     }
   }
@@ -431,9 +509,9 @@ export function validateFamilyStory(payload, story) {
     const rev = srcDirs.some(d => d.a === sd.b && d.b === sd.a);
     if (rev && !exact) fail('故事中互动主体方向与来源相反');
   }
-  if (payload.materials.length > 1) {
+  if (mainMaterials.length > 1) {
     let prevPos = -1;
-    for (const m of payload.materials) {
+    for (const m of mainMaterials) {
       const tokens = contentChars(stripQuotes(m.text));
       let pos = -1;
       for (let i = 0; i < tokens.length - 1; i++) {
@@ -462,6 +540,98 @@ export function validateFamilyStory(payload, story) {
   verifyEventEvidence(payload,title,body);
   verifyDirectObjects(payload,body);
   return { title, body };
+}
+
+function splitSentencesNoQuote(text) {
+  const out = [];
+  let cur = '';
+  let inQuote = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    cur += ch;
+    if (ch === '“' || ch === '「' || ch === '『') inQuote = true;
+    else if (ch === '”' || ch === '」' || ch === '』') inQuote = false;
+    else if (ch === '"') inQuote = !inQuote;
+    else if (!inQuote && /[。！？!?；;\n]/.test(ch)) {
+      const trimmed = cur.trim();
+      if (trimmed) out.push(trimmed);
+      cur = '';
+    }
+  }
+  const tail = cur.trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+export function resolveFamilyStory(payload, story) {
+  validateFamilyPayload(payload);
+  if (!isPlainObject(story) || !hasExactKeys(story, ['title', 'body']) || typeof story.title !== 'string' || typeof story.body !== 'string') {
+    const error = new Error('故事结构无效');
+    error.code = 'invalid_json';
+    throw error;
+  }
+  const title = story.title.trim();
+  const body = story.body.trim();
+  if (!title || !body) {
+    const error = new Error('故事标题或正文为空');
+    error.code = 'invalid_json';
+    throw error;
+  }
+  if (!safeMaterial(title) || !safeMaterial(body)) {
+    const error = new Error('故事未通过安全与事实校验');
+    error.code = 'privacy_check';
+    throw error;
+  }
+  try {
+    return validateFamilyStory(payload, { title, body });
+  } catch (firstError) {
+    const mainMaterials = payload.materials.filter(item => item.background !== true);
+    if (!mainMaterials.length) throw firstError;
+    const makeSafeTitle = item => (stripQuotes(item.text).split(/[。！？!?；;\n，,]+/).map(s => s.trim()).find(Boolean) || item.period || '今日记录').slice(0, 24);
+    const safeTitle = makeSafeTitle(mainMaterials[0]);
+    try {
+      return validateFamilyStory(payload, { title: safeTitle, body });
+    } catch {}
+    if (mainMaterials.length > 1) {
+      const paras = body.split(/\n+/).map(p => p.trim()).filter(Boolean);
+      if (paras.length === mainMaterials.length) {
+        let keptCount = 0;
+        const repaired = mainMaterials.map((item, idx) => {
+          try {
+            validateFamilyStory({ ...payload, materials: [{ ...item, id: 'e1' }] }, { title: makeSafeTitle(item), body: paras[idx] });
+            keptCount++;
+            return paras[idx];
+          } catch {
+            return item.text.trim();
+          }
+        });
+        if (keptCount > 0) {
+          const repairedBody = repaired.join('\n');
+          try { return validateFamilyStory(payload, { title, body: repairedBody }); } catch {}
+          try { return validateFamilyStory(payload, { title: safeTitle, body: repairedBody }); } catch {}
+        }
+      }
+      throw firstError;
+    }
+    const parts = splitSentencesNoQuote(body);
+    if (parts.length > 1) {
+      const srcFull = payload.materials.map(m => `${m.period} ${m.text}`).join('\n');
+      const srcCharSet = new Set(contentChars(srcFull));
+      for (const m of payload.materials) {
+        for (const ch of String(m.period || '')) srcCharSet.add(ch);
+      }
+      const kept = parts.filter(part => {
+        if (!safeMaterial(part)) return false;
+        try { checkSentenceGrounded(part, srcCharSet, srcFull, false); return true; } catch { return false; }
+      });
+      if (kept.length > 0 && kept.length < parts.length && mainMaterials.every(m => normOrderText(kept.join('')).includes(normOrderText(m.text)))) {
+        const repairedBody = kept.join('');
+        try { return validateFamilyStory(payload, { title, body: repairedBody }); } catch {}
+        try { return validateFamilyStory(payload, { title: safeTitle, body: repairedBody }); } catch {}
+      }
+    }
+    throw firstError;
+  }
 }
 
 // R82 scope: src/features/diary/family.js

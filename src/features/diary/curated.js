@@ -246,13 +246,14 @@ function defaultReflectionId(flags) {
   return 'daily_warm';
 }
 
-function openingFor(mainCandidate, style, name) {
+function openingFor(mainCandidate, style, name, r84 = false) {
   if (!mainCandidate) return '';
   if (mainCandidate.kind === 'milestoneMoment') {
-    const body = ensureSentenceEnd(stripLeadingToday(mainCandidate.event.note));
-    if (style === 'parent') return `今天，${body}`;
-    if (style === 'baby') return `今天，${body}`;
-    return `这一页记下了一件小小的成长：${body}`;
+    const raw = String(mainCandidate.event.note || '').trim();
+    const stripped = ensureSentenceEnd(stripLeadingToday(raw));
+    if (style === 'storybook') return `这一页记下了一件小小的成长：${stripped}`;
+    if (r84) return `今天，${stripped}`;
+    return /^(?:我|你|宝宝)?今天/u.test(raw) ? ensureSentenceEnd(raw) : `今天，${stripped}`;
   }
   if (mainCandidate.kind === 'tooth') {
     return {
@@ -768,12 +769,12 @@ function composePeriodSentence(bucket, items, verifiedComparisons, style, name, 
   return clauses.join(snapshot ? '；' : '。') + '。';
 }
 
-function composeLockedBody(events, verifiedComparisons, hasConflictingSleep, mainCandidate, style, name, narrative = null, legacy = false, historical = false, snapshot = false, focus = null, r66 = false) {
+function composeLockedBody(events, verifiedComparisons, hasConflictingSleep, mainCandidate, style, name, narrative = null, legacy = false, historical = false, snapshot = false, focus = null, r66 = false, r84 = false) {
   const consumed = new Set(mainCandidate ? [mainCandidate.key] : []);
   const endedSleepIds = new Set(events.filter(e => e.kind === 'sleepEnd' && e.id).map(e => e.id));
   const paragraphs = [];
 
-  const opening = openingFor(mainCandidate, style, name);
+  const opening = openingFor(mainCandidate, style, name, r84);
   if (opening) paragraphs.push(narrative?.opening ? `${narrative.opening}\n\n${opening}` : opening);
 
   const buckets = { morning: [], midday: [], evening: [] };
@@ -926,7 +927,7 @@ export function generateCuratedDiaryDraft(facts, options = {}) {
   return renderDraft(facts, options, false);
 }
 
-function renderDraft(facts, { style = 'parent', mainId, reflectionId, mode = 'local', narrative }, legacy, historical = false, snapshot = false, r66 = false, r67 = false) {
+function renderDraft(facts, { style = 'parent', mainId, reflectionId, mode = 'local', narrative }, legacy, historical = false, snapshot = false, r66 = false, r67 = false, r84 = false) {
   if (!STYLES.has(style)) throw new RangeError('未知日记风格');
   const { events, hasConflictingSleep, verifiedComparisons, name } = extractDiaryEvidence(facts);
   if (!events.length && !hasConflictingSleep) {
@@ -998,7 +999,7 @@ function renderDraft(facts, { style = 'parent', mainId, reflectionId, mode = 'lo
 
   const focus = (!r66 && normalizedNarrative && style === 'parent' && baseFocus ? letterFocus(baseFocus, normalizedNarrative, r67) : baseFocus) || plainFocus;
   const title = normalizedNarrative?.title || focus?.title || titleFor(chosenMain, events, style, name);
-  const lockedBody = composeLockedBody(events, verifiedComparisons, hasConflictingSleep, chosenMain, style, name, normalizedNarrative, legacy, historical, snapshot, focus, r66);
+  const lockedBody = composeLockedBody(events, verifiedComparisons, hasConflictingSleep, chosenMain, style, name, normalizedNarrative, legacy, historical, snapshot, focus, r66, r84);
   const reflection = normalizedNarrative ? '' : reflectionObj ? reflectionObj.texts[style] : '';
   const body = combineCuratedBody(lockedBody, reflection);
   return {
@@ -1028,7 +1029,7 @@ export function verifyCuratedDraft(facts, { style, title, body, curated }, { all
     const matches = draft => Boolean(draft?.curated) && title === draft.title &&
       curated.lockedBody === draft.curated.lockedBody &&
       (!narrative || [...NARRATIVE_KEYS].every(key => curated.narrative[key] === draft.curated.narrative?.[key]));
-    const tryRender = (legacy, snapshot, allow, r66 = false, r67 = false) => {
+    const tryRender = (legacy, snapshot, allow, r66 = false, r67 = false, r84 = false) => {
       try {
         return matches(renderDraft(facts, {
           style,
@@ -1036,7 +1037,7 @@ export function verifyCuratedDraft(facts, { style, title, body, curated }, { all
           reflectionId: curated.reflectionId,
           narrative,
           mode: curated.mode
-        }, legacy, snapshot, allow, r66, r67));
+        }, legacy, snapshot, allow, r66, r67, r84));
       } catch {
         return false;
       }
@@ -1046,6 +1047,7 @@ export function verifyCuratedDraft(facts, { style, title, body, curated }, { all
       [[false, true], [true, true], [false, false]].some(([legacy, snapshot]) => tryRender(legacy, snapshot, true, false))
       || tryRender(false, false, false, true)
       || tryRender(false, false, false, false, true)
+      || tryRender(false, false, false, false, false, true)
     );
     if (!matchedLegacy && !tryRender(false, false, false, false)) return false;
     if (body !== combineCuratedBody(curated.lockedBody, curated.reflection)) return false;

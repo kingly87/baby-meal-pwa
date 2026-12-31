@@ -162,7 +162,10 @@ test('family-v1 AI生成、脱敏确认、保存读回、手改保存与错误�
     assert.equal(sentBody.includes('小梨'), false);
     const parsedSent = JSON.parse(sentBody);
     assert.ok(confirmPreview.includes('family-v1'));
-    assert.ok(confirmPreview.includes(JSON.stringify(parsedSent)) || confirmPreview.includes(JSON.stringify(parsedSent, null, 2)));
+    for (const material of parsedSent.materials) {
+      assert.ok(confirmPreview.includes(material.text));
+      assert.match(confirmPreview, material.background ? /背景/ : /主线/);
+    }
     assert.equal(confirmPreview.includes(privateEntry.detail), false);
 
     // family-ai 生成、保存与读回

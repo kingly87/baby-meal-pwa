@@ -272,7 +272,7 @@ function familyTimeKey(time){
   return Number.isNaN(d.getTime())?'':String(d.getTime());
 }
 // R81-fix-v1
-function formatFamilyFallback(event){
+function formatFamilyFallback(event,{includeMilkAmount=false}={}){
   if(!event||typeof event!=='object')return '';
   if(event.kind==='tooth'){const info=String(event.detail||event.label||event.tooth||event.name||'').trim();return info?`出牙：${info}`:'记录了出牙';}
   if(event.kind==='new-food'){const info=String(event.detail||event.food||event.label||event.name||'').trim();return info?`新食材：${info}`:'记录了新食材';}
@@ -285,7 +285,9 @@ function formatFamilyFallback(event){
   }
   if(event.kind==='milk'){
     const amount=Number(event.amount??event.ml??event.volume);
-    return Number.isFinite(amount)&&amount>0?'喝了奶':'';
+    if(!Number.isFinite(amount)||amount<=0)return '';
+    if(includeMilkAmount&&!event.planned&&!event.checked)return `喝了${amount}ml奶`;
+    return '喝了奶';
   }
   if(event.kind==='sleepEnd'){
     const rawType=typeof event.sleepType==='string'?event.sleepType.trim():'';
@@ -298,37 +300,65 @@ export function buildFamilyPayload(facts,{style='parent'}={}){
   const {events=[]}=extractDiaryEvidence(facts)||{};
   const babyName=typeof facts?.babyName==='string'?facts.babyName:'';
   const rawMoments=[];
+  const rawBackgrounds=[];
   const seenMoments=new Set();
-  for(const event of events){
-    if(!event||(event.kind!=='moment'&&event.kind!=='mealMoment'))continue;
-    const note=typeof event.note==='string'?event.note.trim():'';
-    if(!note)continue;
-    const text=safeMaterial(note,babyName);
+  const seenBackgrounds=new Set();
+  const makeKey=(event,text)=>{
     const tk=familyTimeKey(event.time);
-    const key=tk?JSON.stringify([tk,text]):(event.id?JSON.stringify(['untimed-id',event.id,text]):JSON.stringify(['untimed',event.kind||'',event.source||'',Boolean(event.planned||event.checked),text,Math.random()]));
-    if(seenMoments.has(key))continue;
-    seenMoments.add(key);
-    rawMoments.push({period:familyPeriod(event.time),text});
-  }
-  let chosen=rawMoments;
-  if(!chosen.length){
-    const fallback=[];
+    return tk?JSON.stringify([tk,text]):(event.id?JSON.stringify(['untimed-id',event.id,text]):JSON.stringify(['untimed',event.kind||'',event.source||'',Boolean(event.planned||event.checked),text,Math.random()]));
+  };
+  events.forEach((event,idx)=>{
+    if(!event)return;
+    if(event.kind==='moment'||event.kind==='mealMoment'){
+      const note=typeof event.note==='string'?event.note.trim():'';
+      if(!note)return;
+      const text=safeMaterial(note,babyName);
+      const key=makeKey(event,text);
+      if(seenMoments.has(key))return;
+      seenMoments.add(key);
+      rawMoments.push({idx,period:familyPeriod(event.time),text});
+      return;
+    }
+    const brief=formatFamilyFallback(event,{includeMilkAmount:true});
+    if(!brief)return;
+    const text=safeMaterial(brief,babyName);
+    const key=makeKey(event,text);
+    if(seenBackgrounds.has(key))return;
+    seenBackgrounds.add(key);
+    rawBackgrounds.push({idx,period:familyPeriod(event.time),text,background:true});
+  });
+  let chosen=[];
+  let totalChars=0;
+  if(rawMoments.length){
+    for(const item of rawMoments){
+      if(chosen.length>=10||totalChars+item.text.length>4500)throw new Error('家庭日记主线素材超出上限，请精简后再生成');
+      chosen.push(item);
+      totalChars+=item.text.length;
+    }
+    for(const item of rawBackgrounds){
+      if(chosen.length>=10)break;
+      if(totalChars+item.text.length>4500)continue;
+      chosen.push(item);
+      totalChars+=item.text.length;
+    }
+    chosen.sort((a,b)=>a.idx-b.idx);
+  }else{
     const seenFallback=new Set();
     for(const event of events){
       if(!event)continue;
-      const brief=formatFamilyFallback(event);
+      const brief=formatFamilyFallback(event,{includeMilkAmount:false});
       if(!brief)continue;
       const text=safeMaterial(brief,babyName);
-      const tk=familyTimeKey(event.time);
-      const key=tk?JSON.stringify([tk,text]):(event.id?JSON.stringify(['untimed-id',event.id,text]):JSON.stringify(['untimed',event.kind||'',event.source||'',Boolean(event.planned||event.checked),text,Math.random()]));
+      const key=makeKey(event,text);
       if(seenFallback.has(key))continue;
       seenFallback.add(key);
-      fallback.push({period:familyPeriod(event.time),text});
+      if(chosen.length>=10||totalChars+text.length>4500)throw new Error('家庭日记主线素材超出上限，请精简后再生成');
+      chosen.push({period:familyPeriod(event.time),text});
+      totalChars+=text.length;
     }
-    chosen=fallback;
   }
   if(!chosen.length)throw new Error('今天还没有可用于生成家庭日记的记录。');
-  const materials=chosen.map((item,index)=>({id:'e'+(index+1),period:item.period,text:item.text}));
+  const materials=chosen.map((item,index)=>({id:'e'+(index+1),period:item.period,text:item.text,...(item.background?{background:true}:{})}));
   return validateFamilyPayload({protocol:'family-v1',style,materials});
 }
 export async function generateFamilyDiary(facts,{style='parent',confirm=globalThis.confirm,config=readAiConfig(),fetcher=globalThis.fetch}={}){
@@ -336,7 +366,8 @@ export async function generateFamilyDiary(facts,{style='parent',confirm=globalTh
   const payload=buildFamilyPayload(facts,{style});
   const normalized=validateAiConfig(config);
   const requestBody=JSON.stringify(payload);
-  if(!confirm('警告：即将通过 Cloudflare 服务及阿里云百炼模型发送以下脱敏素材以生成家庭日记，请先仔细检查，确认不含隐私、真实姓名、住址、联系方式或其他敏感信息后再发送。\n服务地址：'+normalized.endpoint+'\n\n'+requestBody))return null;
+  const lines=payload.materials.map((m,i)=>`${i+1}. [${m.background?'背景':'主线'}] ${m.period}：${m.text}`).join('\n');
+  if(!confirm('请确认发送以下脱敏素材生成家庭日记（family-v1）。\n服务商/地址：Cloudflare Worker / 阿里云百炼（'+normalized.endpoint+'）\n用途：生成可编辑的家庭日记。\n隐私：请确认不含姓名、住址、联系方式或私密健康信息。取消不会发送。\n\n'+lines))return null;
   let response;
   try{response=await fetcher(normalized.endpoint,{method:'POST',redirect:'error',credentials:'omit',headers:{'Content-Type':'application/json','Authorization':'Bearer '+normalized.token},body:requestBody,signal:AbortSignal.timeout(45000)})}
   catch{throw new Error('AI 服务暂时无法连接，原稿保留。')}
@@ -350,6 +381,10 @@ export async function generateFamilyDiary(facts,{style='parent',confirm=globalTh
     if(response.status===429&&error==='quota')throw new Error('AI 日记配额已用完，原稿保留。');
     if(response.status===429&&error==='provider_limit')throw new Error('AI 模型服务暂时限流，请稍后再试；原稿保留。');
     if(response.status===429)throw new Error('AI 服务请求过于频繁或配额已达上限，请稍后再试；原稿保留。');
+    if(response.status===422&&error==='incomplete')throw new Error('AI 生成内容不完整，原稿保留。');
+    if(response.status===422&&error==='invalid_json')throw new Error('AI 返回格式未通过校验，原稿保留。');
+    if(response.status===422&&error==='privacy_check')throw new Error('AI 生成内容未通过隐私校验，原稿保留。');
+    if(response.status===422&&error==='story_check')throw new Error('AI 生成内容未通过事实校验，原稿保留。');
     if(response.status===422)throw new Error('AI 生成内容未通过安全与事实校验，原稿保留。');
     throw new Error('AI 服务暂时不可用，原稿保留。');
   }
@@ -359,6 +394,6 @@ export async function generateFamilyDiary(facts,{style='parent',confirm=globalTh
   if(envelopeKeys.length!==3||envelopeKeys[0]!=='body'||envelopeKeys[1]!=='protocol'||envelopeKeys[2]!=='title'||envelope.protocol!==payload.protocol)throw new Error('AI 家庭日记协议不匹配，原稿保留。');
   let story;
   try{story=validateFamilyStory(payload,{title:envelope.title,body:envelope.body})}
-  catch{throw new Error('AI 生成内容未通过安全与事实校验，原稿保留。')}
+  catch(err){if(err?.code==='privacy_check'||/隐私|privacy/i.test(String(err?.message||'')))throw new Error('AI 生成内容未通过隐私校验，原稿保留。');throw new Error('AI 生成内容未通过安全与事实校验，原稿保留。')}
   return {title:story.title,body:story.body,style:payload.style,origin:'family-ai'};
 }
