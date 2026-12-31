@@ -47,6 +47,84 @@ function fail(msg) {
   throw new Error(msg);
 }
 
+export const FAMILY_DIAGNOSTIC_LABELS = Object.freeze({
+  invalid_structure: '故事结构异常',
+  length_limit: '字数超过限制',
+  empty_content: '缺少有效中文内容',
+  extra_number: '奶量或数量与记录不符',
+  number_period_mismatch: '数值与时段不匹配',
+  extra_period: '包含记录未出现的时段',
+  period_order: '时段顺序与记录不符',
+  period_proximity: '时段与对应事件未就近出现',
+  quote_unclosed: '中文引号未正确闭合',
+  quote_count: '引语数量与记录不符',
+  quote_mismatch: '引语内容或顺序与记录不符',
+  quote_speaker: '对白说话人与记录不符',
+  extra_negation: '新增了记录未出现的否定表达',
+  missing_negation: '遗漏了记录中的否定事实',
+  negation_mismatch: '否定对象与记录不符',
+  ungrounded_content: '包含无记录依据的新增内容',
+  missing_main_content: '遗漏了主线记录内容',
+  segment_order: '多段事件顺序与记录不符',
+  extra_role: '包含记录未出现的家庭角色',
+  extra_action: '新增了未记录的动作',
+  extra_emotion: '包含未记录的情绪或状态',
+  extra_milestone: '包含未记录的首次或里程碑表述',
+  extra_causal: '包含未记录的因果推断',
+  direction_reversed: '互动主体方向与记录相反',
+  spatial_reversed: '物体位置或方位与记录不符',
+  repeated_event: '同一动作或事件重复次数超过记录',
+  object_mismatch: '动作涉及的物件与记录不符'
+});
+
+const DIAGNOSTIC_SCOPES = new Set(['title', 'paragraph', 'whole']);
+const MAX_DIAGNOSTIC_PARAGRAPH = 50;
+
+export function sanitizeFamilyDiagnostic(diag) {
+  if (!isPlainObject(diag)) return null;
+  const keys = Object.keys(diag);
+  if (typeof diag.code !== 'string' || !Object.prototype.hasOwnProperty.call(FAMILY_DIAGNOSTIC_LABELS, diag.code)) return null;
+  if (typeof diag.scope !== 'string' || !DIAGNOSTIC_SCOPES.has(diag.scope)) return null;
+  if (diag.scope === 'paragraph') {
+    if (keys.length !== 3 || !Object.prototype.hasOwnProperty.call(diag, 'paragraph')) return null;
+    if (!Number.isSafeInteger(diag.paragraph) || diag.paragraph < 1 || diag.paragraph > MAX_DIAGNOSTIC_PARAGRAPH) return null;
+    return { code: diag.code, scope: 'paragraph', paragraph: diag.paragraph };
+  }
+  if (keys.length !== 2) return null;
+  return { code: diag.code, scope: diag.scope };
+}
+
+function failDiag(msg, code, scope = 'whole', paragraph) {
+  const err = new Error(msg);
+  const raw = scope === 'paragraph' && Number.isSafeInteger(paragraph) && paragraph >= 1
+    ? { code, scope: 'paragraph', paragraph }
+    : { code, scope: scope === 'title' ? 'title' : 'whole' };
+  const clean = sanitizeFamilyDiagnostic(raw);
+  if (clean) err.diagnostic = clean;
+  throw err;
+}
+
+function getParagraphSpans(body) {
+  const spans = [];
+  const re = /[^\n]+/g;
+  let m;
+  let paraNo = 0;
+  while ((m = re.exec(body))) {
+    if (!m[0].trim()) continue;
+    paraNo++;
+    spans.push({ paraNo, text: m[0], start: m.index, end: m.index + m[0].length });
+  }
+  return spans;
+}
+
+function paraAt(spans, idx) {
+  if (!Array.isArray(spans) || !spans.length || !Number.isInteger(idx) || idx < 0) return null;
+  for (const s of spans) {
+    if (idx >= s.start && idx < s.end) return s.paraNo;
+  }
+  return null;
+}
+
 function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
 }
@@ -70,7 +148,7 @@ export function validateFamilyTitle(title, sourceText) {
   const source = String(sourceText || '');
   for (const role of ROLES) {
     if (value.includes(role) && !source.includes(role)) {
-      fail('标题包含来源未出现的家庭角色');
+      failDiag('标题包含来源未出现的家庭角色', 'extra_role', 'title');
     }
   }
   return value;
@@ -126,16 +204,16 @@ function extractQuants(text) {
   return out;
 }
 
-function extractQuotes(text) {
+function extractQuotes(text, diagScope = 'whole', diagPara) {
   const pairs = [['“', '”'], ['「', '」']];
   for (const [l, r] of pairs) {
     let depth = 0;
     for (const ch of text) {
       if (ch === l) depth++;
       else if (ch === r) depth--;
-      if (depth < 0 || depth > 1) fail('中文引号未正确闭合');
+      if (depth < 0 || depth > 1) failDiag('中文引号未正确闭合', 'quote_unclosed', diagScope, diagPara);
     }
-    if (depth !== 0) fail('中文引号未正确闭合');
+    if (depth !== 0) failDiag('中文引号未正确闭合', 'quote_unclosed', diagScope, diagPara);
   }
   const list = [];
   const re = /“([^“”]*)”|「([^「」]*)」/g;
@@ -219,7 +297,7 @@ function contentChars(text) {
   return chars;
 }
 
-function checkSentenceGrounded(sentence, srcCharSet, srcText, allowShort) {
+function checkSentenceGrounded(sentence, srcCharSet, srcText, allowShort, diagScope = 'whole', diagPara) {
   const plain = stripQuotes(sentence).trim();
   if (!plain) return;
   const chars = contentChars(plain);
@@ -237,9 +315,9 @@ function checkSentenceGrounded(sentence, srcCharSet, srcText, allowShort) {
     }
   }
   const ratio = hit / chars.length;
-  if (maxUnseenRun >= 4) fail('故事包含无来源依据的新增内容');
-  if (chars.length >= (allowShort ? 2 : 3) && ratio < 0.5) fail('故事包含无来源依据的新句子');
-  if (chars.length >= 2 && hit === 0 && !srcText.includes(plain)) fail('故事内容缺少来源依据');
+  if (maxUnseenRun >= 4) failDiag('故事包含无来源依据的新增内容', 'ungrounded_content', diagScope, diagPara);
+  if (chars.length >= (allowShort ? 2 : 3) && ratio < 0.5) failDiag('故事包含无来源依据的新句子', 'ungrounded_content', diagScope, diagPara);
+  if (chars.length >= 2 && hit === 0 && !srcText.includes(plain)) failDiag('故事内容缺少来源依据', 'ungrounded_content', diagScope, diagPara);
 }
 
 export function validateFamilyPayload(payload) {
@@ -298,47 +376,65 @@ export function safeMaterial(text, babyName) {
 export function validateFamilyStory(payload, story) {
   validateFamilyPayload(payload);
   if (!isPlainObject(story) || !hasExactKeys(story, ['title', 'body'])) {
-    fail('故事结构仅允许包含title与body');
+    failDiag('故事结构仅允许包含title与body', 'invalid_structure', 'whole');
   }
   assertPlainText(story.title, '标题');
   assertPlainText(story.body, '正文');
   const title = story.title.trim();
   const body = story.body.trim();
-  if (title.length > 48) fail('标题长度不能超过48字');
-  if (body.length > 2600) fail('正文长度不能超过2600字');
+  if (title.length > 48) failDiag('标题长度不能超过48字', 'length_limit', 'title');
+  if (body.length > 2600) failDiag('正文长度不能超过2600字', 'length_limit', 'whole');
 
-  if (!/[\u4e00-\u9fff]/.test(body)) fail('正文缺少有效中文内容');
+  if (!/[\u4e00-\u9fff]/.test(body)) failDiag('正文缺少有效中文内容', 'empty_content', 'whole');
   if (!safeMaterial(title) || !safeMaterial(body)) throw Object.assign(new Error('标题或正文包含敏感内容'), { code: 'privacy_check' });
+  const bodySpans = getParagraphSpans(body);
   const srcFull = payload.materials.map(m => `${m.period} ${m.text}`).join('\n');
   validateFamilyTitle(title, srcFull);
   const srcPlain = stripQuotes(srcFull);
   const srcQuotes = extractQuotes(srcFull);
   const titleClean = title.replace(/[“”"「」『』]/g, '').trim();
   const titleIsQuote = Boolean(titleClean) && srcQuotes.some(q => (q.inner).includes(titleClean));
+  const titlePlainCheck = titleIsQuote ? '' : stripQuotes(title);
   const storyFull = `${title}\n${body}`;
   const storyPlain = stripQuotes(titleIsQuote ? body : storyFull);
   const srcNums = new Set(srcFull.match(/\d+(?:\.\d+)?/g) || []);
-  for (const n of (storyFull.match(/\d+(?:\.\d+)?/g) || [])) {
-    if (!srcNums.has(n)) fail(`出现无依据数字`);
+  for (const n of (title.match(/\d+(?:\.\d+)?/g) || [])) {
+    if (!srcNums.has(n)) failDiag('出现无依据数字', 'extra_number', 'title');
+  }
+  for (const span of bodySpans) {
+    for (const n of (span.text.match(/\d+(?:\.\d+)?/g) || [])) {
+      if (!srcNums.has(n)) failDiag('出现无依据数字', 'extra_number', 'paragraph', span.paraNo);
+    }
   }
   const actRe = /(哭闹|大哭|抽泣|大笑|咯咯笑|微笑|玩球|踢球|拍球|跑步|蹦跳|画画|唱歌|跳舞|摔倒|爬行|哭|笑)/g;
-  for (const m of storyPlain.matchAll(actRe)) {
-    if (!srcPlain.includes(m[1])) fail(`新增未记录动作`);
+  for (const m of titlePlainCheck.matchAll(actRe)) {
+    if (!srcPlain.includes(m[1])) failDiag('新增未记录动作', 'extra_action', 'title');
+  }
+  for (const span of bodySpans) {
+    const spanPlain = stripQuotes(span.text);
+    for (const m of spanPlain.matchAll(actRe)) {
+      if (!srcPlain.includes(m[1])) failDiag('新增未记录动作', 'extra_action', 'paragraph', span.paraNo);
+    }
   }
   const opp = [['上','下'],['里','外'],['前','后'],['左','右'],['进','出'],['开','关'],['高','低']];
-  for (const [a, b] of opp) {
-    for (const [x, y] of [[a, b], [b, a]]) {
-      const rx = new RegExp(`([\u4e00-\u9fff]{1,3})${x}|${x}([\u4e00-\u9fff]{1,3})`, 'g');
-      for (const m of storyPlain.matchAll(rx)) {
-        const obj = m[1] || m[2];
-        if (obj && !srcPlain.includes(m[0]) && (srcPlain.includes(obj + y) || srcPlain.includes(y + obj))) {
-          fail(`动作或位置反转`);
+  const checkOpp = (text, scope, paraNo) => {
+    for (const [a, b] of opp) {
+      for (const [x, y] of [[a, b], [b, a]]) {
+        const rx = new RegExp(`([\u4e00-\u9fff]{1,3})${x}|${x}([\u4e00-\u9fff]{1,3})`, 'g');
+        for (const m of text.matchAll(rx)) {
+          const obj = m[1] || m[2];
+          if (obj && !srcPlain.includes(m[0]) && (srcPlain.includes(obj + y) || srcPlain.includes(y + obj))) {
+            failDiag('动作或位置反转', 'spatial_reversed', scope, paraNo);
+          }
         }
       }
     }
-  }
+  };
+  checkOpp(titlePlainCheck, 'title');
+  for (const span of bodySpans) checkOpp(stripQuotes(span.text), 'paragraph', span.paraNo);
+
   const mainMaterials = payload.materials.filter(m => m.background !== true);
-  if (!mainMaterials.length) fail('缺少主线素材');
+  if (!mainMaterials.length) failDiag('缺少主线素材', 'missing_main_content', 'whole');
   if (mainMaterials.length >= 1) {
     const normBody = normOrderText(body);
     const toks = mainMaterials.map(m => orderBigrams(m.text));
@@ -347,15 +443,18 @@ export function validateFamilyStory(payload, story) {
       const uniqRaw = mainMaterials.length > 1 ? [...toks[i]].filter(t => toks.every((s, j) => j === i || !s.has(t))) : [...toks[i]];
       const uniq = uniqRaw.length ? uniqRaw : [...toks[i]];
       const hit = uniq.map(t => normBody.indexOf(t)).filter(p => p >= 0).sort((a, b) => a - b)[0];
-      if (uniq.length && hit === undefined) fail(mainMaterials.length > 1 ? `缺少第${i + 1}段独有内容` : '正文缺少主线内容');
+      if (uniq.length && hit === undefined) failDiag(mainMaterials.length > 1 ? `缺少第${i + 1}段独有内容` : '正文缺少主线内容', 'missing_main_content', 'whole');
       if (mainMaterials.length > 1 && hit !== undefined) {
-        if (hit < lastPos) fail('多片段内容顺序错乱');
+        if (hit < lastPos) failDiag('多片段内容顺序错乱', 'segment_order', 'whole');
         const p = mainMaterials[i].period;
         if (p && body.includes(p)) {
           const rawHit = uniq.map(t => body.indexOf(t)).filter(pos => pos >= 0).sort((a, b) => a - b)[0];
           if (rawHit !== undefined) {
             const near = body.slice(Math.max(0, rawHit - 48), rawHit + 48);
-            if (!near.includes(p)) fail(`时段与片段不就近`);
+            if (!near.includes(p)) {
+              const pNo = paraAt(bodySpans, rawHit);
+              failDiag('时段与片段不就近', 'period_proximity', pNo ? 'paragraph' : 'whole', pNo);
+            }
           }
         }
         lastPos = hit;
@@ -365,19 +464,20 @@ export function validateFamilyStory(payload, story) {
   const bodyPlain = stripQuotes(body);
 
   // 1. 引语逐字、次数、顺序、标题引用及对白归属校验
-  const bodyQuotes = extractQuotes(body);
-  const titleQuotes = extractQuotes(title);
-  if (bodyQuotes.length !== srcQuotes.length) fail('正文中文引语数量与来源不一致');
+  const bodyQuotes = extractQuotes(body, 'whole');
+  const titleQuotes = extractQuotes(title, 'title');
+  if (bodyQuotes.length !== srcQuotes.length) failDiag('正文中文引语数量与来源不一致', 'quote_count', 'whole');
   const srcQuoteRawSet = new Set(srcQuotes.map(q => q.raw));
   for (const tq of titleQuotes) {
-    if (!srcQuoteRawSet.has(tq.raw)) fail('标题引用内容与来源引语不一致');
+    if (!srcQuoteRawSet.has(tq.raw)) failDiag('标题引用内容与来源引语不一致', 'quote_mismatch', 'title');
   }
   for (let i = 0; i < srcQuotes.length; i++) {
-    if (bodyQuotes[i].raw !== srcQuotes[i].raw) fail('正文中文引语须逐字保留原文含标点与顺序');
+    const pNo = paraAt(bodySpans, bodyQuotes[i].index);
+    if (bodyQuotes[i].raw !== srcQuotes[i].raw) failDiag('正文中文引语须逐字保留原文含标点与顺序', 'quote_mismatch', pNo ? 'paragraph' : 'whole', pNo);
     const srcSpk = speakerBefore(srcFull, srcQuotes[i].index, payload.style);
     const bodySpk = speakerBefore(body, bodyQuotes[i].index, payload.style);
     if (srcSpk && bodySpk && srcSpk !== bodySpk && !(payload.style === 'parent' && ((srcSpk === '我' && (bodySpk === '妈妈' || bodySpk === '爸爸')) || (bodySpk === '我' && (srcSpk === '妈妈' || srcSpk === '爸爸'))))) {
-      fail('对白归属与来源不一致');
+      failDiag('对白归属与来源不一致', 'quote_speaker', pNo ? 'paragraph' : 'whole', pNo);
     }
   }
 
@@ -394,9 +494,13 @@ export function validateFamilyStory(payload, story) {
       if (srcPeriodSeq[srcPeriodSeq.length - 1] !== p.period) srcPeriodSeq.push(p.period);
     }
   }
-  const storyPeriods = extractPeriods(storyPlain);
-  for (const sp of storyPeriods) {
-    if (!allowedPeriods.has(sp.period)) fail('故事包含来源未记录的时段');
+  for (const sp of extractPeriods(titlePlainCheck)) {
+    if (!allowedPeriods.has(sp.period)) failDiag('故事包含来源未记录的时段', 'extra_period', 'title');
+  }
+  for (const span of bodySpans) {
+    for (const sp of extractPeriods(stripQuotes(span.text))) {
+      if (!allowedPeriods.has(sp.period)) failDiag('故事包含来源未记录的时段', 'extra_period', 'paragraph', span.paraNo);
+    }
   }
   if (srcPeriodSeq.length > 1) {
     const bodyPeriods = extractPeriods(bodyPlain);
@@ -404,7 +508,7 @@ export function validateFamilyStory(payload, story) {
     for (const bp of bodyPeriods) {
       const rank = srcPeriodSeq.indexOf(bp.period);
       if (rank !== -1) {
-        if (rank < lastRank) fail('故事时段顺序与来源不一致');
+        if (rank < lastRank) failDiag('故事时段顺序与来源不一致', 'period_order', 'whole');
         lastRank = rank;
       }
     }
@@ -412,8 +516,13 @@ export function validateFamilyStory(payload, story) {
 
   // 3. 数字与中文量词校验（含数值与时段绑定，禁止跨时段互换）
   const srcQuants = new Set(extractQuants(srcFull));
-  for (const q of extractQuants(storyFull)) {
-    if (!srcQuants.has(q)) fail('故事包含来源未记录的数字或量词');
+  for (const q of extractQuants(title)) {
+    if (!srcQuants.has(q)) failDiag('故事包含来源未记录的数字或量词', 'extra_number', 'title');
+  }
+  for (const span of bodySpans) {
+    for (const q of extractQuants(span.text)) {
+      if (!srcQuants.has(q)) failDiag('故事包含来源未记录的数字或量词', 'extra_number', 'paragraph', span.paraNo);
+    }
   }
   const quantPeriods = new Map();
   for (const m of payload.materials) {
@@ -429,9 +538,9 @@ export function validateFamilyStory(payload, story) {
       for (const p of mPeriods) bucket.add(p);
     }
   }
-  for (const seg of [title, ...body.split(/[。！？!?；;\n]+/)]) {
+  const checkQuantPeriodSeg = (seg, scope, paraNo) => {
     const trimmed = seg.trim();
-    if (!trimmed) continue;
+    if (!trimmed) return;
     const tokens = [];
     for (const p of extractPeriods(trimmed)) {
       tokens.push({ index: p.index, kind: 'period', period: p.period });
@@ -455,16 +564,27 @@ export function validateFamilyStory(payload, story) {
       } else if (activePeriod) {
         const allowed = quantPeriods.get(tok.quant);
         if (allowed && !allowed.has('当日') && !allowed.has(activePeriod)) {
-          fail('故事中数值与时段不匹配');
+          failDiag('故事中数值与时段不匹配', 'number_period_mismatch', scope, paraNo);
         }
       }
+    }
+  };
+  checkQuantPeriodSeg(title, 'title');
+  for (const span of bodySpans) {
+    for (const seg of span.text.split(/[。！？!?；;]+/)) {
+      checkQuantPeriodSeg(seg, 'paragraph', span.paraNo);
     }
   }
 
   // 4. 家庭角色校验
   for (const role of ROLES) {
-    if (storyPlain.includes(role) && !srcFull.includes(role)) {
-      fail('故事包含来源未出现的家庭角色');
+    if (titlePlainCheck.includes(role) && !srcFull.includes(role)) {
+      failDiag('故事包含来源未出现的家庭角色', 'extra_role', 'title');
+    }
+    for (const span of bodySpans) {
+      if (stripQuotes(span.text).includes(role) && !srcFull.includes(role)) {
+        failDiag('故事包含来源未出现的家庭角色', 'extra_role', 'paragraph', span.paraNo);
+      }
     }
   }
 
@@ -473,41 +593,65 @@ export function validateFamilyStory(payload, story) {
   const srcNegs = extractNegs(srcPlain);
   const storyNegs = extractNegs(storyPlain);
   const bodyNegs = extractNegs(bodyPlain);
-  if (srcNegs.size === 0 && storyNegs.size > 0) fail('故事新增了来源未记录的否定表述');
-  if (srcNegs.size > 0 && (storyNegs.size === 0 || bodyNegs.size === 0)) fail('故事遗漏了来源中的否定事实');
+  if (srcNegs.size === 0 && storyNegs.size > 0) {
+    if (extractNegs(titlePlainCheck).size > 0) failDiag('故事新增了来源未记录的否定表述', 'extra_negation', 'title');
+    for (const span of bodySpans) {
+      if (extractNegs(stripQuotes(span.text)).size > 0) failDiag('故事新增了来源未记录的否定表述', 'extra_negation', 'paragraph', span.paraNo);
+    }
+    failDiag('故事新增了来源未记录的否定表述', 'extra_negation', 'whole');
+  }
+  if (srcNegs.size > 0 && (storyNegs.size === 0 || bodyNegs.size === 0)) failDiag('故事遗漏了来源中的否定事实', 'missing_negation', 'whole');
   for (const s of srcNegs) {
     if (![...bodyNegs].some(n => n[0] === s[0] || s.includes(n) || n.includes(s))) {
-      fail('故事正文遗漏了来源中的否定核心');
+      failDiag('故事正文遗漏了来源中的否定核心', 'missing_negation', 'whole');
     }
   }
   for (const n of storyNegs) {
     if (![...srcNegs].some(s => s[0] === n[0] || srcPlainNorm.includes(n))) {
-      fail('故事否定对象与来源不一致');
+      if (extractNegs(titlePlainCheck).has(n)) failDiag('故事否定对象与来源不一致', 'negation_mismatch', 'title');
+      for (const span of bodySpans) {
+        if (extractNegs(stripQuotes(span.text)).has(n)) failDiag('故事否定对象与来源不一致', 'negation_mismatch', 'paragraph', span.paraNo);
+      }
+      failDiag('故事否定对象与来源不一致', 'negation_mismatch', 'whole');
     }
   }
   for (const w of FIRST_WORDS) {
-    if (storyPlain.includes(w) && !FIRST_WORDS.some(sw => srcPlain.includes(sw))) {
-      fail('故事包含来源未记录的首次或里程碑断言');
+    if (!FIRST_WORDS.some(sw => srcPlain.includes(sw))) {
+      if (titlePlainCheck.includes(w)) failDiag('故事包含来源未记录的首次或里程碑断言', 'extra_milestone', 'title');
+      for (const span of bodySpans) {
+        if (stripQuotes(span.text).includes(w)) failDiag('故事包含来源未记录的首次或里程碑断言', 'extra_milestone', 'paragraph', span.paraNo);
+      }
     }
   }
   for (const w of CAUSAL_WORDS) {
-    if (storyPlain.includes(w) && !CAUSAL_WORDS.some(sw => srcPlain.includes(sw))) {
-      fail('故事包含来源未记录的因果推断');
+    if (!CAUSAL_WORDS.some(sw => srcPlain.includes(sw))) {
+      if (titlePlainCheck.includes(w)) failDiag('故事包含来源未记录的因果推断', 'extra_causal', 'title');
+      for (const span of bodySpans) {
+        if (stripQuotes(span.text).includes(w)) failDiag('故事包含来源未记录的因果推断', 'extra_causal', 'paragraph', span.paraNo);
+      }
     }
   }
   for (const emo of EMOTION_WORDS) {
-    if (storyPlain.includes(emo) && !srcPlain.includes(emo) && !srcPlain.includes(emo[0])) {
-      fail('故事包含来源未记录的情绪或状态');
+    if (!srcPlain.includes(emo) && !srcPlain.includes(emo[0])) {
+      if (titlePlainCheck.includes(emo)) failDiag('故事包含来源未记录的情绪或状态', 'extra_emotion', 'title');
+      for (const span of bodySpans) {
+        if (stripQuotes(span.text).includes(emo)) failDiag('故事包含来源未记录的情绪或状态', 'extra_emotion', 'paragraph', span.paraNo);
+      }
     }
   }
 
   // 6. 主体动作/物件方向及多片段顺序校验
   const srcDirs = extractDirections(srcPlain, payload.style);
-  const storyDirs = extractDirections(storyPlain, payload.style);
-  for (const sd of storyDirs) {
-    const exact = srcDirs.some(d => d.a === sd.a && d.b === sd.b);
-    const rev = srcDirs.some(d => d.a === sd.b && d.b === sd.a);
-    if (rev && !exact) fail('故事中互动主体方向与来源相反');
+  const checkDirList = (dirs, scope, paraNo) => {
+    for (const sd of dirs) {
+      const exact = srcDirs.some(d => d.a === sd.a && d.b === sd.b);
+      const rev = srcDirs.some(d => d.a === sd.b && d.b === sd.a);
+      if (rev && !exact) failDiag('故事中互动主体方向与来源相反', 'direction_reversed', scope, paraNo);
+    }
+  };
+  checkDirList(extractDirections(titlePlainCheck, payload.style), 'title');
+  for (const span of bodySpans) {
+    checkDirList(extractDirections(stripQuotes(span.text), payload.style), 'paragraph', span.paraNo);
   }
   if (mainMaterials.length > 1) {
     let prevPos = -1;
@@ -520,7 +664,7 @@ export function validateFamilyStory(payload, story) {
         if (idx !== -1) { pos = idx; break; }
       }
       if (pos !== -1) {
-        if (prevPos !== -1 && pos + 20 < prevPos) fail('多片段叙事顺序与来源时间线倒置');
+        if (prevPos !== -1 && pos + 20 < prevPos) failDiag('多片段叙事顺序与来源时间线倒置', 'segment_order', 'whole');
         if (pos > prevPos) prevPos = pos;
       }
     }
@@ -531,14 +675,16 @@ export function validateFamilyStory(payload, story) {
   for (const p of allowedPeriods) {
     for (const ch of p) srcCharSet.add(ch);
   }
-  checkSentenceGrounded(title, srcCharSet, srcFull, true);
-  const sentences = body.split(/[。！？!?；;\n]+/).map(s => s.trim()).filter(Boolean);
-  for (const s of sentences) {
-    checkSentenceGrounded(s, srcCharSet, srcFull, false);
+  checkSentenceGrounded(title, srcCharSet, srcFull, true, 'title');
+  for (const span of bodySpans) {
+    const sentences = span.text.split(/[。！？!?；;]+/).map(s => s.trim()).filter(Boolean);
+    for (const s of sentences) {
+      checkSentenceGrounded(s, srcCharSet, srcFull, false, 'paragraph', span.paraNo);
+    }
   }
 
-  verifyEventEvidence(payload,title,body);
-  verifyDirectObjects(payload,body);
+  verifyEventEvidence(payload, title, body, bodySpans);
+  verifyDirectObjects(payload, body, bodySpans);
   return { title, body };
 }
 
@@ -589,9 +735,14 @@ export function resolveFamilyStory(payload, story) {
     if (!mainMaterials.length) throw firstError;
     const makeSafeTitle = item => (stripQuotes(item.text).split(/[。！？!?；;\n，,]+/).map(s => s.trim()).find(Boolean) || item.period || '今日记录').slice(0, 24);
     const safeTitle = makeSafeTitle(mainMaterials[0]);
+    let preferredError = firstError;
     try {
       return validateFamilyStory(payload, { title: safeTitle, body });
-    } catch {}
+    } catch (safeTitleError) {
+      if (firstError?.diagnostic?.scope === 'title' && safeTitleError?.diagnostic && safeTitleError.diagnostic.scope !== 'title') {
+        preferredError = safeTitleError;
+      }
+    }
     if (mainMaterials.length > 1) {
       const paras = body.split(/\n+/).map(p => p.trim()).filter(Boolean);
       if (paras.length === mainMaterials.length) {
@@ -611,7 +762,7 @@ export function resolveFamilyStory(payload, story) {
           try { return validateFamilyStory(payload, { title: safeTitle, body: repairedBody }); } catch {}
         }
       }
-      throw firstError;
+      throw preferredError;
     }
     const parts = splitSentencesNoQuote(body);
     if (parts.length > 1) {
@@ -630,7 +781,7 @@ export function resolveFamilyStory(payload, story) {
         try { return validateFamilyStory(payload, { title: safeTitle, body: repairedBody }); } catch {}
       }
     }
-    throw firstError;
+    throw preferredError;
   }
 }
 
@@ -741,7 +892,7 @@ function extractSpatialRelations(text) {
   return res;
 }
 
-function checkSpatialEvidence(payload, title, body) {
+function checkSpatialEvidence(payload, title, body, bodySpans) {
   const srcRels = [];
   for (let i = 0; i < payload.materials.length; i++) {
     const rels = extractSpatialRelations(payload.materials[i].text);
@@ -761,37 +912,40 @@ function checkSpatialEvidence(payload, title, body) {
   };
   const srcPairs = payload.materials.flatMap((m, matIdx) => extractPlacePairs(m.text).map(r => ({ ...r, matIdx })));
   if (srcRels.length === 0 && srcPairs.length === 0) return;
-  const storyPairs = [...extractPlacePairs(title), ...extractPlacePairs(body)];
-  for (const sr of storyPairs) {
-    if (srcPairs.some(s => sameSpatialEntity(sr.obj, s.obj) && sameSpatialEntity(sr.ref, s.ref) && sr.loc === s.loc)) continue;
-    if (srcPairs.some(s => sameSpatialEntity(sr.obj, s.ref) && sameSpatialEntity(sr.ref, s.obj))) fail('故事中物体与参照物位置颠倒');
-    if (srcPairs.some(s => sameSpatialEntity(sr.obj, s.obj) && sameSpatialEntity(sr.ref, s.ref) && sr.loc !== s.loc)) fail('故事中物体相对方位与来源不符');
-  }
-
-  const storyRels = [
-    ...extractSpatialRelations(title),
-    ...extractSpatialRelations(body)
-  ];
-  for (const sr of storyRels) {
-    const exact = srcRels.some(s => sameSpatialEntity(sr.obj, s.obj) && sameSpatialEntity(sr.ref, s.ref) && sr.loc === s.loc);
-    if (exact) continue;
-
-    const reversed = srcRels.some(s => sameSpatialEntity(sr.obj, s.ref) && sameSpatialEntity(sr.ref, s.obj));
-    if (reversed) fail('故事中物体与参照物位置颠倒');
-
-    const wrongLoc = srcRels.some(s => sameSpatialEntity(sr.obj, s.obj) && sameSpatialEntity(sr.ref, s.ref) && sr.loc !== s.loc);
-    if (wrongLoc) fail('故事中物体相对方位与来源不符');
-
-    const objMats = new Set(srcRels.filter(s => sameSpatialEntity(sr.obj, s.obj) || sameSpatialEntity(sr.obj, s.ref)).map(s => s.matIdx));
-    const refMats = new Set(srcRels.filter(s => sameSpatialEntity(sr.ref, s.ref) || sameSpatialEntity(sr.ref, s.obj)).map(s => s.matIdx));
-    if (objMats.size > 0 && refMats.size > 0) {
-      let sameMat = false;
-      for (const idx of objMats) {
-        if (refMats.has(idx)) sameMat = true;
-      }
-      if (!sameMat) fail('故事中多个片段的物体与参照物发生对调');
+  const checkPairs = (pairs, scope, paraNo) => {
+    for (const sr of pairs) {
+      if (srcPairs.some(s => sameSpatialEntity(sr.obj, s.obj) && sameSpatialEntity(sr.ref, s.ref) && sr.loc === s.loc)) continue;
+      if (srcPairs.some(s => sameSpatialEntity(sr.obj, s.ref) && sameSpatialEntity(sr.ref, s.obj))) failDiag('故事中物体与参照物位置颠倒', 'spatial_reversed', scope, paraNo);
+      if (srcPairs.some(s => sameSpatialEntity(sr.obj, s.obj) && sameSpatialEntity(sr.ref, s.ref) && sr.loc !== s.loc)) failDiag('故事中物体相对方位与来源不符', 'spatial_reversed', scope, paraNo);
     }
-  }
+  };
+  const checkRels = (rels, scope, paraNo) => {
+    for (const sr of rels) {
+      const exact = srcRels.some(s => sameSpatialEntity(sr.obj, s.obj) && sameSpatialEntity(sr.ref, s.ref) && sr.loc === s.loc);
+      if (exact) continue;
+
+      const reversed = srcRels.some(s => sameSpatialEntity(sr.obj, s.ref) && sameSpatialEntity(sr.ref, s.obj));
+      if (reversed) failDiag('故事中物体与参照物位置颠倒', 'spatial_reversed', scope, paraNo);
+
+      const wrongLoc = srcRels.some(s => sameSpatialEntity(sr.obj, s.obj) && sameSpatialEntity(sr.ref, s.ref) && sr.loc !== s.loc);
+      if (wrongLoc) failDiag('故事中物体相对方位与来源不符', 'spatial_reversed', scope, paraNo);
+
+      const objMats = new Set(srcRels.filter(s => sameSpatialEntity(sr.obj, s.obj) || sameSpatialEntity(sr.obj, s.ref)).map(s => s.matIdx));
+      const refMats = new Set(srcRels.filter(s => sameSpatialEntity(sr.ref, s.ref) || sameSpatialEntity(sr.ref, s.obj)).map(s => s.matIdx));
+      if (objMats.size > 0 && refMats.size > 0) {
+        let sameMat = false;
+        for (const idx of objMats) {
+          if (refMats.has(idx)) sameMat = true;
+        }
+        if (!sameMat) failDiag('故事中多个片段的物体与参照物发生对调', 'spatial_reversed', scope, paraNo);
+      }
+    }
+  };
+  checkPairs(extractPlacePairs(title), 'title');
+  const spans = Array.isArray(bodySpans) && bodySpans.length ? bodySpans : getParagraphSpans(body);
+  for (const span of spans) checkPairs(extractPlacePairs(span.text), 'paragraph', span.paraNo);
+  checkRels(extractSpatialRelations(title), 'title');
+  for (const span of spans) checkRels(extractSpatialRelations(span.text), 'paragraph', span.paraNo);
 }
 
 function normEventActor(raw, style, lastActor) {
@@ -816,7 +970,7 @@ function extractRepeatCount(clause) {
   return n > 1 ? n : 1;
 }
 
-function extractEventsFromText(text, style, isStory) {
+function extractEventsFromText(text, style, isStory, state) {
   const plain = stripQuotes(String(text || ''));
   const sentences = plain.split(/[。！？!?；;\n]+/);
   const delims = plain.match(/[。！？!?；;\n]+/g) || [];
@@ -827,8 +981,9 @@ function extractEventsFromText(text, style, isStory) {
   const reRedup = new RegExp(`(${EVENT_VERB_PAT})(?:了|一)?\\1`);
   const reVerb = new RegExp(`(${EVENT_VERB_PAT})`);
 
-  const events = [];
-  let lastActor = '宝宝';
+  const events = state && Array.isArray(state.events) ? state.events : [];
+  const startLen = events.length;
+  let lastActor = state && typeof state.lastActor === 'string' ? state.lastActor : '宝宝';
 
   for (let si = 0; si < sentences.length; si++) {
     const sent = sentences[si].trim();
@@ -899,10 +1054,11 @@ function extractEventsFromText(text, style, isStory) {
       events.push({ actor, verb, obj, target, timeSlot, count: extractRepeatCount(rawClause) });
     }
   }
-  return events;
+  if (state) state.lastActor = lastActor;
+  return events.slice(startLen);
 }
 
-function checkEventRepetition(payload, body) {
+function checkEventRepetition(payload, body, bodySpans) {
   const srcPool = [];
   for (const m of payload.materials) {
     const evs = extractEventsFromText(m.text, payload.style, false);
@@ -913,32 +1069,36 @@ function checkEventRepetition(payload, body) {
     }
   }
 
-  const bodyEvents = extractEventsFromText(body, payload.style, true);
+  const spans = Array.isArray(bodySpans) && bodySpans.length ? bodySpans : getParagraphSpans(body);
   const unmatched = new Map();
+  const extractState = { events: [], lastActor: '宝宝' };
 
-  for (const ev of bodyEvents) {
-    const match = srcPool.find(p => p.actor === ev.actor && p.verb === ev.verb && p.target === ev.target && (p.obj === ev.obj || (p.obj && ev.obj && sameSpatialEntity(p.obj, ev.obj))));
-    if (match) {
-      if (match.remaining < ev.count) fail('故事中同一事件重复次数超过来源记录');
-      match.remaining -= ev.count;
-      match.used += ev.count;
-    } else {
-      const key = `${ev.actor}|${ev.verb}|${ev.obj}|${ev.target}`;
-      const next = (unmatched.get(key) || 0) + ev.count;
-      unmatched.set(key, next);
-      if (next > 1) fail('故事中同一事件重复次数超过来源记录');
+  for (const span of spans) {
+    const bodyEvents = extractEventsFromText(span.text, payload.style, true, extractState);
+    for (const ev of bodyEvents) {
+      const match = srcPool.find(p => p.actor === ev.actor && p.verb === ev.verb && p.target === ev.target && (p.obj === ev.obj || (p.obj && ev.obj && sameSpatialEntity(p.obj, ev.obj))));
+      if (match) {
+        if (match.remaining < ev.count) failDiag('故事中同一事件重复次数超过来源记录', 'repeated_event', 'paragraph', span.paraNo);
+        match.remaining -= ev.count;
+        match.used += ev.count;
+      } else {
+        const key = `${ev.actor}|${ev.verb}|${ev.obj}|${ev.target}`;
+        const next = (unmatched.get(key) || 0) + ev.count;
+        unmatched.set(key, next);
+        if (next > 1) failDiag('故事中同一事件重复次数超过来源记录', 'repeated_event', 'paragraph', span.paraNo);
+      }
     }
   }
 }
 
-function verifyEventEvidence(payload, title, body) {
+function verifyEventEvidence(payload, title, body, bodySpans) {
   if (!payload || !Array.isArray(payload.materials)) return;
-  checkSpatialEvidence(payload, title, body);
-  checkEventRepetition(payload, body);
+  checkSpatialEvidence(payload, title, body, bodySpans);
+  checkEventRepetition(payload, body, bodySpans);
 }
 
 // R82 src/features/diary/family.js - verifyDirectObjects
-function verifyDirectObjects(payload,body) {
+function verifyDirectObjects(payload, body, bodySpans) {
   const srcText = (payload && Array.isArray(payload.materials) ? payload.materials : [])
     .map(m => stripQuotes(String((m && m.text) || ''))).join('。');
   const bodyText = stripQuotes(String(body || ''));
@@ -982,16 +1142,19 @@ function verifyDirectObjects(payload,body) {
   };
 
   const srcMap = extract(srcText);
-  const bodyMap = extract(bodyText);
-  for (const [verb, objs] of bodyMap.entries()) {
-    const allowed = srcMap.get(verb);
-    if (!allowed || allowed.size === 0) continue;
-    for (const obj of objs) {
-      let ok = false;
-      for (const sObj of allowed) {
-        if (sameObj(obj, sObj)) { ok = true; break; }
+  const spans = Array.isArray(bodySpans) && bodySpans.length ? bodySpans : getParagraphSpans(body);
+  for (const span of spans) {
+    const bodyMap = extract(stripQuotes(span.text));
+    for (const [verb, objs] of bodyMap.entries()) {
+      const allowed = srcMap.get(verb);
+      if (!allowed || allowed.size === 0) continue;
+      for (const obj of objs) {
+        let ok = false;
+        for (const sObj of allowed) {
+          if (sameObj(obj, sObj)) { ok = true; break; }
+        }
+        if (!ok) failDiag('动宾物件与来源不符', 'object_mismatch', 'paragraph', span.paraNo);
       }
-      if (!ok) fail(`动宾物件与来源不符：${verb}→${obj}`);
     }
   }
 }

@@ -249,7 +249,15 @@ export async function generateCuratedNarrativeDiary(facts,{style='parent',confir
 
 // R81 family-v1 | scope: src/features/diary/ai-client.js (append)
 import {extractDiaryEvidence} from './writer.js';
-import {validateFamilyPayload,safeMaterial,validateFamilyStory} from './family.js';
+import {validateFamilyPayload,safeMaterial,validateFamilyStory,sanitizeFamilyDiagnostic,FAMILY_DIAGNOSTIC_LABELS} from './family.js';
+function formatFamilyDiagnosticMessage(raw){
+  const diag=sanitizeFamilyDiagnostic(raw);
+  if(!diag)return '';
+  const label=FAMILY_DIAGNOSTIC_LABELS[diag.code];
+  if(diag.scope==='paragraph')return `AI 草稿第 ${diag.paragraph} 段 · ${label}（${diag.code}）。原稿保留。`;
+  if(diag.scope==='title')return `AI 草稿标题 · ${label}（${diag.code}）。原稿保留。`;
+  return `AI 草稿全文 · ${label}（${diag.code}）。原稿保留。`;
+}
 const FAMILY_MEAL_SLOTS={breakfast:'早餐',lunch:'午餐',dinner:'晚餐',snack:'加餐'};
 const FAMILY_SLEEP_TYPES={nap:'小睡',night:'夜觉'};
 function familyPeriod(time){
@@ -372,7 +380,7 @@ export async function generateFamilyDiary(facts,{style='parent',confirm=globalTh
   try{response=await fetcher(normalized.endpoint,{method:'POST',redirect:'error',credentials:'omit',headers:{'Content-Type':'application/json','Authorization':'Bearer '+normalized.token},body:requestBody,signal:AbortSignal.timeout(45000)})}
   catch{throw new Error('AI 服务暂时无法连接，原稿保留。')}
   if(!response.ok){
-    const {error}=await response.json().catch(()=>null)||{};
+    const {error,diagnostic}=await response.json().catch(()=>null)||{};
     if(response.status===400)throw new Error('日记请求内容未通过校验，原稿保留。');
     if(response.status===403&&error==='access')throw new Error('日记访问码不正确，请检查 AI 服务设置。');
     if(response.status===403&&error==='origin')throw new Error('当前页面未获日记服务授权。');
@@ -384,7 +392,7 @@ export async function generateFamilyDiary(facts,{style='parent',confirm=globalTh
     if(response.status===422&&error==='incomplete')throw new Error('AI 生成内容不完整，原稿保留。');
     if(response.status===422&&error==='invalid_json')throw new Error('AI 返回格式未通过校验，原稿保留。');
     if(response.status===422&&error==='privacy_check')throw new Error('AI 生成内容未通过隐私校验，原稿保留。');
-    if(response.status===422&&error==='story_check')throw new Error('AI 生成内容未通过事实校验，原稿保留。');
+    if(response.status===422&&error==='story_check')throw new Error(formatFamilyDiagnosticMessage(diagnostic)||'AI 生成内容未通过事实校验，原稿保留。');
     if(response.status===422)throw new Error('AI 生成内容未通过安全与事实校验，原稿保留。');
     throw new Error('AI 服务暂时不可用，原稿保留。');
   }
@@ -394,6 +402,6 @@ export async function generateFamilyDiary(facts,{style='parent',confirm=globalTh
   if(envelopeKeys.length!==3||envelopeKeys[0]!=='body'||envelopeKeys[1]!=='protocol'||envelopeKeys[2]!=='title'||envelope.protocol!==payload.protocol)throw new Error('AI 家庭日记协议不匹配，原稿保留。');
   let story;
   try{story=validateFamilyStory(payload,{title:envelope.title,body:envelope.body})}
-  catch(err){if(err?.code==='privacy_check'||/隐私|privacy/i.test(String(err?.message||'')))throw new Error('AI 生成内容未通过隐私校验，原稿保留。');throw new Error('AI 生成内容未通过安全与事实校验，原稿保留。')}
+  catch(err){if(err?.code==='privacy_check'||/隐私|privacy/i.test(String(err?.message||'')))throw new Error('AI 生成内容未通过隐私校验，原稿保留。');throw new Error(formatFamilyDiagnosticMessage(err?.diagnostic)||'AI 生成内容未通过安全与事实校验，原稿保留。')}
   return {title:story.title,body:story.body,style:payload.style,origin:'family-ai'};
 }

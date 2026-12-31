@@ -35,7 +35,7 @@ import{recordsView}from'./ui/records.js';
 import{growthView,growthEditDialog}from'./ui/growth.js';
 import{clockComparisonView}from'./ui/clock-comparison.js';
 import{createDiaryPanel}from'./ui/diary.js';
-import{settingsView}from'./ui/settings.js';
+import{settingsView,bindSettingsVersion}from'./ui/settings.js';
 import{onboardingView}from'./ui/onboarding.js';
 import{toast}from'./ui/feedback.js';
 import{openDialog,openActionDialog}from'./ui/dialogs.js';
@@ -119,7 +119,7 @@ async function browserApp(){
   menuBrowser.reconcile(store.weeks);mount('view-meals',mealsView({week:store.week,weeks:store.weeks,menuBrowser:menuBrowser.value(),recipes,stage:store.activeBaby.stage,shopping,preferences,recipeBrowser}));
    const growthData=growthViewProps(allData,renderBabyId);
    let clockComparisonHtml;try{clockComparisonHtml=recordDataError?clockComparisonView(null,{error:'作息对比数据暂时无法读取，请稍后重试',days:clockDays}):clockComparisonView(clockComparisonModel({babyId:renderBabyId,records:dailyRecords,sleeps,menus:allData.weeklyMenus,moments:allData.moments,days:clockDays,endDate:today,now:new Date()}))}catch(error){console.error('作息对比数据读取失败',error);clockComparisonHtml=clockComparisonView(null,{error:'作息对比数据暂时无法读取，请稍后重试',days:clockDays})}
-   mount('view-records',recordsView({records:dailyRecords,sleeps,sleepMinutes,sleepUnavailable:Boolean(dataErrors.sleepSessions),recordsUnavailable:Boolean(dataErrors.dailyRecords),today,observations:allData.newFoodObservations.filter(x=>x.babyId===renderBabyId),reminders:allData.reminders.filter(x=>x.babyId===renderBabyId),dataError:recordDataError?'记录数据暂时无法读取，请稍后重试':''}));mount('view-growth',growthView({timeline:line,chart:chartModel(growthData.measurements,growthChartField),chartField:growthChartField,trend,trendError,clockComparisonHtml,...growthData}));mount('view-settings',settingsView({baby:store.activeBaby,babies:store.babies,theme:appearance.getTheme()}));
+   mount('view-records',recordsView({records:dailyRecords,sleeps,sleepMinutes,sleepUnavailable:Boolean(dataErrors.sleepSessions),recordsUnavailable:Boolean(dataErrors.dailyRecords),today,observations:allData.newFoodObservations.filter(x=>x.babyId===renderBabyId),reminders:allData.reminders.filter(x=>x.babyId===renderBabyId),dataError:recordDataError?'记录数据暂时无法读取，请稍后重试':''}));mount('view-growth',growthView({timeline:line,chart:chartModel(growthData.measurements,growthChartField),chartField:growthChartField,trend,trendError,clockComparisonHtml,...growthData}));mount('view-settings',settingsView({baby:store.activeBaby,babies:store.babies,theme:appearance.getTheme()}));bindSettingsVersion(document.getElementById('view-settings'));
   document.getElementById('baby-greeting').textContent=`${store.activeBaby.name}的今天`;
   document.getElementById('today-date').textContent=new Date().toLocaleDateString('zh-CN',{month:'long',day:'numeric',weekday:'long'});
   visibleBabyId=renderBabyId;visibleBoundary=renderBoundary;bindActions(renderBabyId,renderBoundary);
