@@ -272,7 +272,8 @@ function stripQuotes(text) {
   let out = '';
   let last = 0;
   for (const q of quotes) {
-    out += s.slice(last, q.index) + ' ';
+    const sep = /[。！？!?]\s*$/.test(q.inner) ? '。' : ' ';
+    out += s.slice(last, q.index) + sep;
     last = q.end;
   }
   out += s.slice(last);
@@ -1410,19 +1411,42 @@ function extractLocatedEvents(body, style, bodySpans) {
   const spans = Array.isArray(bodySpans) && bodySpans.length ? bodySpans : getParagraphSpans(body);
   const located = [];
   const state = { events: [], lastActor: '宝宝' };
-  const sentRe = /[^。！？!?；;\n]+(?:[。！？!?；;\n]+|$)/g;
   for (const span of spans) {
-    sentRe.lastIndex = 0;
-    let m;
-    while ((m = sentRe.exec(span.text))) {
-      const chunk = m[0];
-      if (!chunk.trim()) continue;
-      const evs = extractEventsFromText(chunk, style, true, state);
-      const pos = span.start + m.index;
-      for (const ev of evs) {
-        located.push({ ...ev, pos, paraNo: span.paraNo });
+    const text = span.text;
+    let chunkStart = 0;
+    let expectedClose = null;
+    const emitChunk = end => {
+      const chunk = text.slice(chunkStart, end);
+      if (chunk.trim()) {
+        const evs = extractEventsFromText(chunk, style, true, state);
+        const pos = span.start + chunkStart;
+        for (const ev of evs) {
+          located.push({ ...ev, pos, paraNo: span.paraNo });
+        }
+      }
+      chunkStart = end;
+    };
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (expectedClose === null) {
+        if (Object.prototype.hasOwnProperty.call(QUOTE_OPEN_TO_CLOSE, ch)) {
+          expectedClose = QUOTE_OPEN_TO_CLOSE[ch];
+        } else if (/[。！？!?；;\n]/.test(ch)) {
+          let end = i + 1;
+          while (end < text.length && /[。！？!?；;\n]/.test(text[end])) end++;
+          emitChunk(end);
+          i = end - 1;
+        }
+      } else if (ch === expectedClose) {
+        expectedClose = null;
+        const prevCh = i > 0 ? text[i - 1] : '';
+        const nextCh = i + 1 < text.length ? text[i + 1] : '';
+        if (/[。！？!?]/.test(prevCh) && nextCh && !/[。！？!?；;\n]/.test(nextCh)) {
+          emitChunk(i + 1);
+        }
       }
     }
+    if (chunkStart < text.length) emitChunk(text.length);
   }
   return located;
 }
@@ -1965,34 +1989,133 @@ function formatBackgroundParagraph(bgs) {
   return sentences.join('');
 }
 
-function splitBodySentencesWithOffsets(body) {
+function formatBackgroundInlineClauses(bgs) {
+  if (!bgs.length) return '';
+  const parts = [];
+  let curPeriod = '';
+  for (const bg of bgs) {
+    const p = bg.period && bg.period !== '当日' ? bg.period : '';
+    parts.push(formatBackgroundClause(bg, curPeriod));
+    if (p) curPeriod = p;
+  }
+  return parts.join('，');
+}
+
+function splitBodyUnitsWithOffsets(body) {
   const out = [];
   let start = 0;
   let expectedClose = null;
+  const pushUnit = (end, { isParaEnd = false, isSentenceEnd = false, isCommaEnd = false } = {}) => {
+    const raw = body.slice(start, end);
+    if (raw.trim()) {
+      out.push({ start, end, raw, isParaEnd, isSentenceEnd, isCommaEnd });
+    } else if (isParaEnd && out.length > 0) {
+      out[out.length - 1].raw += raw;
+      out[out.length - 1].end = end;
+      out[out.length - 1].isParaEnd = true;
+      out[out.length - 1].isSentenceEnd = true;
+      out[out.length - 1].isCommaEnd = false;
+    }
+    start = end;
+  };
+
   for (let i = 0; i < body.length; i++) {
     const ch = body[i];
     if (expectedClose === null) {
       if (Object.prototype.hasOwnProperty.call(QUOTE_OPEN_TO_CLOSE, ch)) {
         expectedClose = QUOTE_OPEN_TO_CLOSE[ch];
-      } else if (/[。！？!?；;\n]/.test(ch)) {
-        const end = i + 1;
-        const raw = body.slice(start, end);
-        if (raw.trim()) {
-          out.push({ start, end, text: raw.trim(), trailingNewline: ch === '\n' });
-        } else if (ch === '\n' && out.length > 0) {
-          out[out.length - 1].trailingNewline = true;
+      } else if (ch === '\n') {
+        let end = i + 1;
+        while (end < body.length && body[end] === '\n') end++;
+        pushUnit(end, { isParaEnd: true, isSentenceEnd: true });
+        i = end - 1;
+      } else if (/[。！？!?；;]/.test(ch)) {
+        let end = i + 1;
+        let isParaEnd = false;
+        while (end < body.length && body[end] === '\n') {
+          isParaEnd = true;
+          end++;
         }
-        start = end;
+        pushUnit(end, { isParaEnd, isSentenceEnd: true });
+        i = end - 1;
+      } else if (ch === '，' || ch === ',') {
+        pushUnit(i + 1, { isCommaEnd: true });
       }
     } else if (ch === expectedClose) {
       expectedClose = null;
+      const prevCh = i > 0 ? body[i - 1] : '';
+      const nextCh = i + 1 < body.length ? body[i + 1] : '';
+      if (/[。！？!?]/.test(prevCh) && nextCh && !/[。！？!?；;，,\n]/.test(nextCh)) {
+        pushUnit(i + 1, { isSentenceEnd: true });
+      }
     }
   }
   if (start < body.length) {
-    const raw = body.slice(start);
-    if (raw.trim()) out.push({ start, end: body.length, text: raw.trim(), trailingNewline: false });
+    pushUnit(body.length, { isSentenceEnd: true });
   }
   return out;
+}
+
+function locateMainRawPos(material, body, plainBody, units, style, bodyQuotes, uniqBigrams, minRawPos) {
+  const srcQuotes = scanQuotes(material.text, { strict: false });
+  const srcEvents = extractEventsFromText(material.text, style, false);
+  const srcSpatial = extractSpatialRelations(material.text);
+  const unitState = { events: [], lastActor: '宝宝' };
+  for (const unit of units) {
+    const unitEvs = extractEventsFromText(unit.raw, style, true, unitState);
+    if (unit.end <= minRawPos) continue;
+    if (srcEvents.length > 0 && srcEvents.some(se => unitEvs.some(ue => eventsMatch(se, ue)))) {
+      return unit.start;
+    }
+    if (srcSpatial.length > 0) {
+      const unitSpatial = extractSpatialRelations(unit.raw);
+      if (srcSpatial.some(sr => unitSpatial.some(ur => sameSpatialEntity(sr.obj, ur.obj) && sameSpatialEntity(sr.ref, ur.ref) && sr.loc === ur.loc))) {
+        return unit.start;
+      }
+    }
+    if (srcQuotes.length > 0 && srcQuotes.some(sq => unit.raw.includes(sq.inner))) {
+      return unit.start;
+    }
+    if (uniqBigrams.length > 0) {
+      const normUnit = normActionText(unit.raw);
+      if (uniqBigrams.some(t => normUnit.includes(t))) {
+        return unit.start;
+      }
+    }
+  }
+
+  if (srcQuotes.length > 0) {
+    for (const bq of bodyQuotes) {
+      if (bq.index >= minRawPos && srcQuotes.some(sq => sq.inner === bq.inner)) {
+        return bq.index;
+      }
+    }
+  }
+
+  for (const t of uniqBigrams) {
+    if (!t) continue;
+    const idx = plainBody.indexOf(t, minRawPos);
+    if (idx >= 0) return idx;
+  }
+
+  const srcNorm = normFullCoverageText(material.text, style);
+  if (srcNorm) {
+    const rawMap = [];
+    let bodyNorm = '';
+    for (let i = 0; i < plainBody.length; i++) {
+      const ch = plainBody[i];
+      const mapped = normFullCoverageText(ch, style);
+      for (let k = 0; k < mapped.length; k++) {
+        bodyNorm += mapped[k];
+        rawMap.push(i);
+      }
+    }
+    let startNorm = 0;
+    while (startNorm < rawMap.length && rawMap[startNorm] < minRawPos) startNorm++;
+    const normIdx = bodyNorm.indexOf(srcNorm, startNorm);
+    if (normIdx >= 0 && normIdx < rawMap.length) return rawMap[normIdx];
+  }
+  return -1;
 }
 
 function enrichMissingBackgrounds(payload, body) {
@@ -2036,90 +2159,86 @@ function enrichMissingBackgrounds(payload, body) {
   }
   if (!mainIndices.length) return body;
 
-  const paras = body.split(/\n+/).map(p => p.trim()).filter(Boolean);
-
-  if (matched.size === 0) {
-    const out = [];
-    if (mainIndices.length > 1 && paras.length === mainIndices.length) {
-      let cursor = 0;
-      for (let k = 0; k < mainIndices.length; k++) {
-        const before = [];
-        while (cursor < toInsert.length && toInsert[cursor].index < mainIndices[k]) {
-          before.push(toInsert[cursor++]);
-        }
-        if (before.length) out.push(formatBackgroundParagraph(before));
-        out.push(paras[k]);
-      }
-      const after = toInsert.slice(cursor);
-      if (after.length) out.push(formatBackgroundParagraph(after));
-      return out.join('\n');
-    }
-
-    const firstMainIdx = mainIndices[0];
-    const before = toInsert.filter(b => b.index < firstMainIdx);
-    const after = toInsert.filter(b => b.index > firstMainIdx);
-    if (before.length) out.push(formatBackgroundParagraph(before));
-    out.push(body.trim());
-    if (after.length) out.push(formatBackgroundParagraph(after));
-    return out.join('\n');
+  if (matched.size === 0 && mainIndices.length === 1) {
+    const before = toInsert.filter(b => b.index < mainIndices[0]);
+    const after = toInsert.filter(b => b.index > mainIndices[0]);
+    return [formatBackgroundParagraph(before), body, formatBackgroundParagraph(after)].filter(Boolean).join('\n');
   }
 
-  const sents = splitBodySentencesWithOffsets(body);
-  if (!sents.length) return body;
+  const units = splitBodyUnitsWithOffsets(body);
+  if (!units.length) return body;
 
-  const findSentIdx = pos => {
-    for (let i = 0; i < sents.length; i++) {
-      if (pos >= sents[i].start && pos < sents[i].end) return i;
+  const findUnitIdx = pos => {
+    for (let i = 0; i < units.length; i++) {
+      if (pos >= units[i].start && pos < units[i].end) return i;
     }
-    return sents.length - 1;
+    return units.length - 1;
   };
 
   const anchors = [];
   for (const [matIdx, span] of matched.entries()) {
-    anchors.push({ matIdx, pos: span.start, sIdx: findSentIdx(span.start) });
+    anchors.push({ matIdx, pos: span.start, unitIdx: findUnitIdx(span.start) });
   }
 
-  const bodySpans = getParagraphSpans(body);
-  const bodyEvents = extractLocatedEvents(body, payload.style, bodySpans);
-  const bodySpatial = extractSpatialRelations(body);
+  const plainBody = maskQuotesKeepOffsets(body);
   const bodyQuotes = scanQuotes(body, { strict: false });
   const mainMaterials = mainIndices.map(i => payload.materials[i]);
   const toks = mainMaterials.map(m => orderBigrams(m.text));
-  const matchState = { usedEvents: new Set(), nextNormIdx: 0 };
+  let minMainRawPos = 0;
   for (let i = 0; i < mainMaterials.length; i++) {
     const uniqRaw = mainMaterials.length > 1 ? [...toks[i]].filter(t => toks.every((s, j) => j === i || !s.has(t))) : [...toks[i]];
     const uniq = uniqRaw.length ? uniqRaw : [...toks[i]];
-    const mRes = matchMainMaterialInBody(mainMaterials[i], body, payload.style, bodyEvents, bodySpatial, uniq, matchState, bodyQuotes);
-    if (mRes.covered && typeof mRes.pos === 'number' && mRes.pos >= 0) {
-      anchors.push({ matIdx: mainIndices[i], pos: mRes.pos, sIdx: findSentIdx(mRes.pos) });
+    const rawPos = locateMainRawPos(mainMaterials[i], body, plainBody, units, payload.style, bodyQuotes, uniq, minMainRawPos);
+    if (rawPos >= 0) {
+      const uIdx = findUnitIdx(rawPos);
+      anchors.push({ matIdx: mainIndices[i], pos: rawPos, unitIdx: uIdx });
+      minMainRawPos = units[uIdx].end;
     }
   }
   anchors.sort((a, b) => a.matIdx - b.matIdx);
 
-  const beforeSent = Array.from({ length: sents.length }, () => []);
+  const beforeUnit = Array.from({ length: units.length }, () => []);
   const afterLast = [];
+  const firstMainIdx = mainIndices[0];
+  const firstMatchedBgIdx = matched.size > 0 ? Math.min(...matched.keys()) : Infinity;
 
   for (const bg of toInsert) {
+    if (bg.index < firstMainIdx && bg.index < firstMatchedBgIdx) {
+      beforeUnit[0].push(bg);
+      continue;
+    }
     const nextAnchor = anchors.find(a => a.matIdx > bg.index);
+    let prevAnchor = null;
+    for (const a of anchors) {
+      if (a.matIdx < bg.index) prevAnchor = a;
+      else break;
+    }
     if (nextAnchor) {
-      beforeSent[nextAnchor.sIdx].push(bg);
+      if (prevAnchor && prevAnchor.unitIdx >= nextAnchor.unitIdx) return body;
+      beforeUnit[nextAnchor.unitIdx].push(bg);
     } else {
       afterLast.push(bg);
     }
   }
 
   let rebuilt = '';
-  for (let i = 0; i < sents.length; i++) {
-    if (beforeSent[i].length) {
-      rebuilt += formatBackgroundParagraph(beforeSent[i]);
+  for (let i = 0; i < units.length; i++) {
+    if (beforeUnit[i].length) {
+      if (i === 0) {
+        rebuilt += `${formatBackgroundParagraph(beforeUnit[i])}\n`;
+      } else if (units[i - 1].isCommaEnd) {
+        rebuilt += `${formatBackgroundInlineClauses(beforeUnit[i])}，`;
+      } else if (units[i - 1].isParaEnd) {
+        rebuilt += `${formatBackgroundParagraph(beforeUnit[i])}\n`;
+      } else {
+        rebuilt += formatBackgroundParagraph(beforeUnit[i]);
+      }
     }
-    rebuilt += sents[i].text;
-    if (sents[i].trailingNewline && i < sents.length - 1) {
-      rebuilt += '\n';
-    }
+    rebuilt += units[i].raw;
   }
   if (afterLast.length) {
-    rebuilt += (rebuilt.includes('\n') ? '\n' : '') + formatBackgroundParagraph(afterLast);
+    if (rebuilt && !rebuilt.endsWith('\n')) rebuilt += '\n';
+    rebuilt += formatBackgroundParagraph(afterLast);
   }
   return rebuilt;
 }

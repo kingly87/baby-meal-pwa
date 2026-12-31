@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { MemoryRepository } from '../src/db.js';
 import { buildDiaryFacts } from '../src/features/diary/facts.js';
 import { buildFamilyPayload, generateFamilyDiary } from '../src/features/diary/ai-client.js';
-import { validateFamilyStory } from '../src/features/diary/family.js';
+import { resolveFamilyStory, validateFamilyStory } from '../src/features/diary/family.js';
 import { handler } from '../server/diary/worker.js';
 
 const day = '2026-12-24';
@@ -392,4 +392,208 @@ test('R89 两段独立睡眠背景漏一拒绝且单句改写按时序补全', a
     assert.ok(ordered[i] >= 0, `补全正文应包含第 ${i + 1} 个关键节点`);
     if (i > 0) assert.ok(ordered[i] > ordered[i - 1], '两段独立睡眠及全天背景应严格按时间先后排列');
   }
+});
+
+test('R89 补写顺序修复：双主线合段、逗号分句与全背景子集组合回归', () => {
+  const baseTwoMainPayload = {
+    protocol: 'family-v1',
+    style: 'parent',
+    materials: [
+      { id: 'e1', period: '早上', text: '喝了180ml奶', background: true },
+      { id: 'e2', period: '上午', text: '宝宝拍了拍小手。' },
+      { id: 'e3', period: '中午', text: '午餐吃了番茄牛肉面', background: true },
+      { id: 'e4', period: '下午', text: '小睡醒了', background: true },
+      { id: 'e5', period: '傍晚', text: '晚餐吃了南瓜软饭', background: true },
+      { id: 'e6', period: '晚上', text: '宝宝挥了挥手。' }
+    ]
+  };
+
+  const singleMainPayload = {
+    protocol: 'family-v1',
+    style: 'parent',
+    materials: [
+      { id: 'e1', period: '早上', text: '喝了180ml奶', background: true },
+      { id: 'e2', period: '上午', text: '宝宝拍了拍小手。' },
+      { id: 'e3', period: '中午', text: '午餐吃了番茄牛肉面', background: true },
+      { id: 'e4', period: '下午', text: '小睡醒了', background: true },
+      { id: 'e5', period: '傍晚', text: '晚餐吃了南瓜软饭', background: true }
+    ]
+  };
+
+  const assertStrictOrder = (body, markers, label) => {
+    let prev = -1;
+    for (const marker of markers) {
+      const idx = typeof marker === 'string' ? body.indexOf(marker) : body.search(marker);
+      assert.ok(idx >= 0, `${label}: 应包含 ${marker}`);
+      assert.ok(idx > prev, `${label}: ${marker} 顺序应严格递增 (${idx} > ${prev})\n正文:\n${body}`);
+      prev = idx;
+    }
+  };
+
+  // 1. 复现 1：双主线同一段
+  const resTwoMainSamePara = resolveFamilyStory(baseTwoMainPayload, {
+    title: '拍拍小手',
+    body: '上午你拍了拍小手。晚上你挥了挥手。'
+  });
+  validateFamilyStory(baseTwoMainPayload, resTwoMainSamePara);
+  assertStrictOrder(
+    resTwoMainSamePara.body,
+    [/180\s*ml/, '你拍了拍小手', '番茄牛肉面', /小睡醒了/, '南瓜软饭', '你挥了挥手'],
+    '双主线同一段补写'
+  );
+
+  // 2. 复现 2：单主线逗号分句
+  const resComma = resolveFamilyStory(singleMainPayload, {
+    title: '拍拍小手',
+    body: '早上喝了180ml奶，上午你拍了拍小手，傍晚吃了南瓜软饭。'
+  });
+  validateFamilyStory(singleMainPayload, resComma);
+  assertStrictOrder(
+    resComma.body,
+    [/180\s*ml/, '你拍了拍小手', '番茄牛肉面', /小睡醒了/, '南瓜软饭'],
+    '单主线逗号分句补写'
+  );
+
+  // 3. 自动组合回归：4 条背景的全部 16 种子集 × 3 种分隔方式（合段句号、换行分段、逗号分句）
+  const bgClauses = [
+    { key: 'milk', idx: 0, clause: '早上喝了180ml奶' },
+    { key: 'lunch', idx: 2, clause: '中午吃了番茄牛肉面' },
+    { key: 'nap', idx: 3, clause: '下午小睡醒了' },
+    { key: 'dinner', idx: 4, clause: '傍晚吃了南瓜软饭' }
+  ];
+  const separators = [
+    { name: '合段句号', join: parts => parts.map(p => `${p}。`).join('') },
+    { name: '换行分段', join: parts => parts.map(p => `${p}。`).join('\n') },
+    { name: '逗号分句', join: parts => `${parts.join('，')}。` }
+  ];
+
+  for (let mask = 0; mask < 16; mask++) {
+    const picked = bgClauses.filter((_, bit) => (mask & (1 << bit)) !== 0);
+    for (const sep of separators) {
+      // 双主线组合
+      const twoMainSeq = [
+        ...picked.map(x => ({ idx: x.idx, text: x.clause })),
+        { idx: 1, text: '上午你拍了拍小手' },
+        { idx: 5, text: '晚上你挥了挥手' }
+      ].sort((a, b) => a.idx - b.idx).map(x => x.text);
+      const twoMainDraft = { title: '拍拍小手', body: sep.join(twoMainSeq) };
+      const twoMainRes = resolveFamilyStory(baseTwoMainPayload, twoMainDraft);
+      validateFamilyStory(baseTwoMainPayload, twoMainRes);
+      assertStrictOrder(
+        twoMainRes.body,
+        [/180\s*ml/, '你拍了拍小手', '番茄牛肉面', /小睡醒了/, '南瓜软饭', '你挥了挥手'],
+        `双主线 mask=${mask} ${sep.name}`
+      );
+
+      // 单主线组合
+      const oneMainSeq = [
+        ...picked.map(x => ({ idx: x.idx, text: x.clause })),
+        { idx: 1, text: '上午你拍了拍小手' }
+      ].sort((a, b) => a.idx - b.idx).map(x => x.text);
+      const oneMainDraft = { title: '拍拍小手', body: sep.join(oneMainSeq) };
+      const oneMainRes = resolveFamilyStory(singleMainPayload, oneMainDraft);
+      validateFamilyStory(singleMainPayload, oneMainRes);
+      assertStrictOrder(
+        oneMainRes.body,
+        [/180\s*ml/, '你拍了拍小手', '番茄牛肉面', /小睡醒了/, '南瓜软饭'],
+        `单主线 mask=${mask} ${sep.name}`
+      );
+    }
+  }
+});
+
+test('R89 补写顺序修复：单主线多段感想保留、真实倒序负例与对白保护', () => {
+  const singleMainPayload = {
+    protocol: 'family-v1',
+    style: 'parent',
+    materials: [
+      { id: 'e1', period: '早上', text: '喝了180ml奶', background: true },
+      { id: 'e2', period: '上午', text: '宝宝拍了拍小手，我有点意外。' },
+      { id: 'e3', period: '中午', text: '午餐吃了番茄牛肉面', background: true },
+      { id: 'e4', period: '下午', text: '小睡醒了', background: true },
+      { id: 'e5', period: '傍晚', text: '晚餐吃了南瓜软饭', background: true }
+    ]
+  };
+
+  // 1. 单主线多段感想保留（两段不被拆开）
+  const multiParaRes = resolveFamilyStory(singleMainPayload, {
+    title: '拍拍小手',
+    body: '上午你拍了拍小手。\n我有点意外。'
+  });
+  validateFamilyStory(singleMainPayload, multiParaRes);
+  assert.ok(
+    multiParaRes.body.includes('上午你拍了拍小手。\n我有点意外。'),
+    `单主线多段感想应完整保留不被拆开\n正文:\n${multiParaRes.body}`
+  );
+  const idxMilk = multiParaRes.body.indexOf('180ml');
+  const idxMain = multiParaRes.body.indexOf('上午你拍了拍小手。');
+  const idxReflect = multiParaRes.body.indexOf('我有点意外。');
+  const idxLunch = multiParaRes.body.indexOf('番茄牛肉面');
+  assert.ok(idxMilk >= 0 && idxMilk < idxMain && idxMain < idxReflect && idxReflect < idxLunch);
+
+  // 2. 真实倒序负例仍拒绝
+  const twoMainPayload = {
+    protocol: 'family-v1',
+    style: 'parent',
+    materials: [
+      { id: 'e1', period: '早上', text: '喝了180ml奶', background: true },
+      { id: 'e2', period: '上午', text: '宝宝拍了拍小手。' },
+      { id: 'e3', period: '中午', text: '午餐吃了番茄牛肉面', background: true },
+      { id: 'e4', period: '下午', text: '小睡醒了', background: true },
+      { id: 'e5', period: '傍晚', text: '晚餐吃了南瓜软饭', background: true },
+      { id: 'e6', period: '晚上', text: '宝宝挥了挥手。' }
+    ]
+  };
+  assert.throws(
+    () => resolveFamilyStory(twoMainPayload, {
+      title: '拍拍小手',
+      body: '晚上你挥了挥手。上午你拍了拍小手。'
+    }),
+    err => err?.diagnostic?.code === 'period_order' || err?.diagnostic?.code === 'segment_order',
+    '真实倒序双主线必须继续拒绝'
+  );
+  const reverseBgPayload = {
+    protocol: 'family-v1',
+    style: 'parent',
+    materials: [
+      { id: 'e1', period: '早上', text: '喝了180ml奶', background: true },
+      { id: 'e2', period: '上午', text: '宝宝拍了拍小手。' },
+      { id: 'e3', period: '中午', text: '午餐吃了番茄牛肉面', background: true },
+      { id: 'e4', period: '下午', text: '小睡醒了', background: true },
+      { id: 'e5', period: '傍晚', text: '晚餐吃了南瓜软饭', background: true }
+    ]
+  };
+  assert.throws(
+    () => resolveFamilyStory(reverseBgPayload, {
+      title: '拍拍小手',
+      body: '傍晚吃了南瓜软饭，上午你拍了拍小手，早上喝了180ml奶。'
+    }),
+    err => err?.diagnostic?.code === 'period_order',
+    '真实倒序背景必须继续拒绝'
+  );
+
+  // 3. 对白保护：引号内含逗号与句末标点时绝不在引号内插入背景
+  const quotePayload = {
+    protocol: 'family-v1',
+    style: 'parent',
+    materials: [
+      { id: 'e1', period: '早上', text: '喝了180ml奶', background: true },
+      { id: 'e2', period: '上午', text: '宝宝拍了拍小手，妈妈说：“拍手，拍手。”' },
+      { id: 'e3', period: '中午', text: '午餐吃了番茄牛肉面', background: true },
+      { id: 'e4', period: '下午', text: '小睡醒了', background: true },
+      { id: 'e5', period: '傍晚', text: '晚餐吃了南瓜软饭', background: true },
+      { id: 'e6', period: '晚上', text: '宝宝挥了挥手。' }
+    ]
+  };
+  const quoteRes = resolveFamilyStory(quotePayload, {
+    title: '拍拍小手',
+    body: '上午你拍了拍小手，妈妈说：“拍手，拍手。”晚上你挥了挥手。'
+  });
+  validateFamilyStory(quotePayload, quoteRes);
+  assert.ok(quoteRes.body.includes('妈妈说：“拍手，拍手。”'), '引号对白必须逐字完整保留');
+  const qMilk = quoteRes.body.indexOf('180ml');
+  const qQuote = quoteRes.body.indexOf('妈妈说：“拍手，拍手。”');
+  const qLunch = quoteRes.body.indexOf('番茄牛肉面');
+  const qWave = quoteRes.body.indexOf('你挥了挥手');
+  assert.ok(qMilk >= 0 && qMilk < qQuote && qQuote < qLunch && qLunch < qWave, '对白外安全边界补写顺序应正确');
 });

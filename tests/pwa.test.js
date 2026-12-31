@@ -22,8 +22,8 @@ test('manifest identifies 小小日子 with unchanged installation scope and 192
 
 test('service worker has safe caching, navigation fallback and controlled updates', async () => {
   const sw=await readFile('service-worker.js','utf8');
-  assert.ok(sw.includes("const CACHE_NAME='baby-growth-v1-20260720-r89'"));
-  assert.equal(APP_VERSION,'R89');
+  assert.ok(sw.includes("const CACHE_NAME='baby-growth-v1-20260720-r90'"));
+  assert.equal(APP_VERSION,'R90');
   const cacheMatch=sw.match(/const CACHE_NAME='baby-growth-v1-\d{8}-(r\d+)'/);
   assert.ok(cacheMatch);
   assert.equal(cacheMatch[1].toUpperCase(),APP_VERSION);
@@ -42,14 +42,14 @@ test('service worker activation deletes only obsolete caches owned by this appli
     location:{origin:'https://example.test'}
   };
   const caches={
-    keys:async()=>['baby-growth-v1-20260720-r51','baby-growth-v1-20260720-r59','baby-growth-v1-20260720-r60','baby-growth-v1-20260720-r61','baby-growth-v1-20260720-r62','baby-growth-v1-20260720-r63','baby-growth-v1-20260720-r64','baby-growth-v1-20260720-r65','baby-growth-v1-20260720-r66','baby-growth-v1-20260720-r67','baby-growth-v1-20260720-r84','baby-growth-v1-20260720-r85','baby-growth-v1-20260720-r86','baby-growth-v1-20260720-r87','baby-growth-v1-20260720-r88','baby-growth-v1-20260720-r89','other-app-cache'],
+    keys:async()=>['baby-growth-v1-20260720-r51','baby-growth-v1-20260720-r59','baby-growth-v1-20260720-r60','baby-growth-v1-20260720-r61','baby-growth-v1-20260720-r62','baby-growth-v1-20260720-r63','baby-growth-v1-20260720-r64','baby-growth-v1-20260720-r65','baby-growth-v1-20260720-r66','baby-growth-v1-20260720-r67','baby-growth-v1-20260720-r84','baby-growth-v1-20260720-r85','baby-growth-v1-20260720-r86','baby-growth-v1-20260720-r87','baby-growth-v1-20260720-r88','baby-growth-v1-20260720-r89','baby-growth-v1-20260720-r90','other-app-cache'],
     delete:async key=>{deleted.push(key); return true}
   };
   vm.runInNewContext(await readFile('service-worker.js','utf8'),{self,caches,URL});
   let activation;
   listeners.activate({waitUntil(promise){activation=promise}});
   await activation;
-  assert.deepEqual(deleted,['baby-growth-v1-20260720-r51','baby-growth-v1-20260720-r59','baby-growth-v1-20260720-r60','baby-growth-v1-20260720-r61','baby-growth-v1-20260720-r62','baby-growth-v1-20260720-r63','baby-growth-v1-20260720-r64','baby-growth-v1-20260720-r65','baby-growth-v1-20260720-r66','baby-growth-v1-20260720-r67','baby-growth-v1-20260720-r84','baby-growth-v1-20260720-r85','baby-growth-v1-20260720-r86','baby-growth-v1-20260720-r87','baby-growth-v1-20260720-r88']);
+  assert.deepEqual(deleted,['baby-growth-v1-20260720-r51','baby-growth-v1-20260720-r59','baby-growth-v1-20260720-r60','baby-growth-v1-20260720-r61','baby-growth-v1-20260720-r62','baby-growth-v1-20260720-r63','baby-growth-v1-20260720-r64','baby-growth-v1-20260720-r65','baby-growth-v1-20260720-r66','baby-growth-v1-20260720-r67','baby-growth-v1-20260720-r84','baby-growth-v1-20260720-r85','baby-growth-v1-20260720-r86','baby-growth-v1-20260720-r87','baby-growth-v1-20260720-r88','baby-growth-v1-20260720-r89']);
 });
 
 test('service worker reads only the current application cache', async () => {
@@ -67,7 +67,7 @@ test('service worker reads only the current application cache', async () => {
     clients:{},location:{origin:'https://example.test'}
   };
   const caches={
-    open:async name=>{assert.equal(name,'baby-growth-v1-20260720-r89'); return activeCache},
+    open:async name=>{assert.equal(name,'baby-growth-v1-20260720-r90'); return activeCache},
     match:async()=>{globalReads++; return {source:'other-cache'}}
   };
   const fetch=async request=>{if(request.mode==='navigate')throw new Error('offline'); return networkResponse};
