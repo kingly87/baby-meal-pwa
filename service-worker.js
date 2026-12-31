@@ -1,4 +1,4 @@
-const CACHE_NAME='baby-growth-v1-20260720-r83-trial';
+const CACHE_NAME='baby-growth-v1-20260720-r84';
 const APP_SHELL=[
   "./","./index.html","./manifest.webmanifest","./assets/styles/app.css","./assets/icons/icon.svg","./assets/icons/today-care.svg","./assets/icons/icon-192.svg","./assets/icons/icon-512.svg","./data/recipes.js","./data/recipes-base.js","./data/stage4-recipes-v2.js","./data/stage4-recipes-v2-rows.js","./data/curated-stage5-asian.js","./data/curated-stage5-breakfast.js","./data/curated-stage5-main.js",
   "./src/app.js","./src/db.js","./src/store.js","./src/router.js","./src/core/id.js","./src/core/dates.js","./src/core/schema.js",
@@ -10,7 +10,7 @@ const APP_SHELL=[
   "./src/ui/render.js","./src/ui/today.js","./src/ui/meals.js","./src/ui/records.js","./src/ui/growth.js","./src/ui/diary.js","./src/ui/daily-trends.js","./src/ui/clock-comparison.js","./src/ui/settings.js","./src/ui/onboarding.js","./src/ui/feedback.js","./src/ui/dialogs.js"
 ];
 
-self.addEventListener('install',event=>event.waitUntil(caches.open(CACHE_NAME).then(cache=>cache.addAll(APP_SHELL))));
+self.addEventListener('install',event=>event.waitUntil(caches.open(CACHE_NAME).then(cache=>cache.addAll(APP_SHELL.map(url=>new Request(url,{cache:'reload'}))))));
 self.addEventListener('activate',event=>event.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(key=>key.startsWith('baby-growth-v1-')&&key!==CACHE_NAME).map(key=>caches.delete(key)))).then(()=>self.clients.claim())));
 self.addEventListener('message',event=>{if(event.data?.type==='SKIP_WAITING')self.skipWaiting();if(event.data?.type==='SCHEDULE_NOTIFICATION')event.waitUntil(self.registration.showNotification(event.data.title,{body:'打开应用查看当前事项',tag:`task-${event.data.taskId}`,data:{url:'./',taskId:event.data.taskId}}))});
 

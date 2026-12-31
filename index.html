@@ -31,7 +31,47 @@
     </nav>
   </div>
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
-  <script type="module" src="./src/app.js"></script>
+  <script type="module">
+    import('./src/app.js').catch(() => {
+      const main = document.getElementById('app-main');
+      if (!main) return;
+      main.innerHTML = '<section class="card" style="margin:24px auto;max-width:420px;padding:20px;text-align:center"><h2>页面启动失败</h2><p>应用资源加载未完成，请点击下方按钮重试。您的数据不会被清除。</p><button id="app-retry-btn" type="button" class="primary-button">重试加载</button></section>';
+      const btn = document.getElementById('app-retry-btn');
+      if (!btn) return;
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = '正在刷新…';
+        const reload = () => location.reload();
+        try {
+          const sw = navigator.serviceWorker;
+          const reg = sw && await sw.getRegistration();
+          if (!reg) return reload();
+          let reloaded = false;
+          const onceReload = () => { if (!reloaded) { reloaded = true; reload(); } };
+          sw.addEventListener('controllerchange', onceReload, { once: true });
+          const activate = (worker) => {
+            if (!worker) return false;
+            if (worker.state === 'installed') {
+              worker.postMessage({ type: 'SKIP_WAITING' });
+              return true;
+            }
+            worker.addEventListener('statechange', () => {
+              if (worker.state === 'installed') worker.postMessage({ type: 'SKIP_WAITING' });
+              else if (worker.state === 'redundant') onceReload();
+            });
+            return true;
+          };
+          if (reg.waiting && activate(reg.waiting)) return;
+          await reg.update();
+          if (reg.waiting && activate(reg.waiting)) return;
+          if (reg.installing && activate(reg.installing)) return;
+          reload();
+        } catch {
+          reload();
+        }
+      }, { once: true });
+    });
+  </script>
 </body>
 </html>
 
