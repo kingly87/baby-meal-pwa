@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test",
+    "test:diary": "node --test tests/diary-quality-gate.test.js tests/diary-r85.test.js tests/diary-diagnostics.test.js tests/diary-family.test.js tests/diary-family-events.test.js tests/diary-curated.test.js tests/diary-correct.test.js",
     "check": "node --check src/app.js"
   }
 }

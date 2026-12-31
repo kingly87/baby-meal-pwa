@@ -215,30 +215,214 @@ function extractQuants(text) {
   return out;
 }
 
-function extractQuotes(text, diagScope = 'whole', diagPara) {
-  const pairs = [['“', '”'], ['「', '」']];
-  for (const [l, r] of pairs) {
-    let depth = 0;
-    for (const ch of text) {
-      if (ch === l) depth++;
-      else if (ch === r) depth--;
-      if (depth < 0 || depth > 1) failDiag('中文引号未正确闭合', 'quote_unclosed', diagScope, diagPara);
-    }
-    if (depth !== 0) failDiag('中文引号未正确闭合', 'quote_unclosed', diagScope, diagPara);
-  }
+const QUOTE_OPEN_TO_CLOSE = { '“': '”', '「': '」', '『': '』', '"': '"' };
+const QUOTE_CLOSERS = new Set(['”', '」', '』']);
+
+function scanQuotes(text, { strict = false, diagScope = 'whole', diagPara, spans } = {}) {
+  const s = String(text || '');
   const list = [];
-  const re = /“([^“”]*)”|「([^「」]*)」/g;
-  let m;
-  while ((m = re.exec(text))) {
-    const raw = m[0];
-    const inner = m[1] !== undefined ? m[1] : m[2];
-    list.push({ raw, inner, index: m.index, end: m.index + raw.length });
+  let open = null;
+  let expectedClose = null;
+  let start = -1;
+  const failUnclosed = idx => {
+    const pNo = spans ? paraAt(spans, idx) : null;
+    failDiag('中文引号未正确闭合', 'quote_unclosed', pNo ? 'paragraph' : diagScope, pNo || diagPara);
+  };
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (open === null) {
+      if (Object.prototype.hasOwnProperty.call(QUOTE_OPEN_TO_CLOSE, ch)) {
+        open = ch;
+        expectedClose = QUOTE_OPEN_TO_CLOSE[ch];
+        start = i;
+      } else if (QUOTE_CLOSERS.has(ch)) {
+        if (strict) failUnclosed(i);
+      }
+    } else if (ch === expectedClose) {
+      list.push({
+        raw: s.slice(start, i + 1),
+        inner: s.slice(start + 1, i),
+        open,
+        close: ch,
+        index: start,
+        end: i + 1
+      });
+      open = null;
+      expectedClose = null;
+      start = -1;
+    } else if (Object.prototype.hasOwnProperty.call(QUOTE_OPEN_TO_CLOSE, ch) || QUOTE_CLOSERS.has(ch)) {
+      if (strict) failUnclosed(i);
+    }
   }
+  if (open !== null && strict) failUnclosed(start);
   return list;
 }
 
+function extractQuotes(text, diagScope = 'whole', diagPara, spans) {
+  return scanQuotes(text, { strict: true, diagScope, diagPara, spans });
+}
+
 function stripQuotes(text) {
-  return text.replace(/“[^“”]*”|「[^「」]*」/g, ' ');
+  const s = String(text || '');
+  const quotes = scanQuotes(s, { strict: false });
+  if (!quotes.length) return s;
+  let out = '';
+  let last = 0;
+  for (const q of quotes) {
+    out += s.slice(last, q.index) + ' ';
+    last = q.end;
+  }
+  out += s.slice(last);
+  return out;
+}
+
+function speakerCompatible(srcSpk, bodySpk, style) {
+  if (!srcSpk || !bodySpk) return true;
+  if (srcSpk === bodySpk) return true;
+  return style === 'parent' && (
+    (srcSpk === '我' && (bodySpk === '妈妈' || bodySpk === '爸爸')) ||
+    (bodySpk === '我' && (srcSpk === '妈妈' || srcSpk === '爸爸'))
+  );
+}
+
+function matchBodyQuotesToSource(srcQuotes, bodyQuotes, bodyText, style, requireSpeaker) {
+  const m = srcQuotes.length;
+  const n = bodyQuotes.length;
+  const memo = new Map();
+  const solve = (bi, si) => {
+    const key = bi * (m + 1) + si;
+    if (memo.has(key)) return memo.get(key);
+    let res = null;
+    if (si === m) {
+      res = bi === n ? [] : null;
+    } else {
+      const sq = srcQuotes[si];
+      if (bi < n && bodyQuotes[bi].inner === sq.inner) {
+        let spkOk = true;
+        if (requireSpeaker) {
+          const bodySpk = speakerBefore(bodyText, bodyQuotes[bi].index, style);
+          if (sq.isBackground && !sq.speaker) {
+            spkOk = !bodySpk;
+          } else {
+            spkOk = speakerCompatible(sq.speaker, bodySpk, style);
+          }
+        }
+        if (spkOk) {
+          const tail = solve(bi + 1, si + 1);
+          if (tail !== null) res = [si, ...tail];
+        }
+      }
+      if (res === null && sq.isBackground) {
+        res = solve(bi, si + 1);
+      }
+    }
+    memo.set(key, res);
+    return res;
+  };
+  return solve(0, 0);
+}
+
+function validateFamilyQuotes(payload, title, body, bodySpans) {
+  const srcQuotes = [];
+  for (let i = 0; i < payload.materials.length; i++) {
+    const mat = payload.materials[i];
+    const qs = extractQuotes(mat.text, 'whole');
+    for (const q of qs) {
+      srcQuotes.push({
+        ...q,
+        matIdx: i,
+        isBackground: mat.background === true,
+        speaker: speakerBefore(mat.text, q.index, payload.style)
+      });
+    }
+  }
+  const mainSrcQuotes = srcQuotes.filter(q => !q.isBackground);
+  const titleQuotes = extractQuotes(title, 'title');
+  const bodyQuotes = extractQuotes(body, 'whole', undefined, bodySpans);
+
+  const srcInnerSet = new Set(srcQuotes.map(q => q.inner));
+  for (const tq of titleQuotes) {
+    if (!srcInnerSet.has(tq.inner)) {
+      failDiag('标题引用内容与来源引语不一致', 'quote_mismatch', 'title');
+    }
+  }
+
+  if (bodyQuotes.length < mainSrcQuotes.length) {
+    failDiag('正文中文引语数量与来源不一致', 'quote_count', 'whole');
+  }
+  if (bodyQuotes.length > srcQuotes.length) {
+    const maxAllowed = new Map();
+    for (const sq of srcQuotes) maxAllowed.set(sq.inner, (maxAllowed.get(sq.inner) || 0) + 1);
+    const seen = new Map();
+    let badPara = null;
+    for (const bq of bodyQuotes) {
+      const next = (seen.get(bq.inner) || 0) + 1;
+      seen.set(bq.inner, next);
+      if (next > (maxAllowed.get(bq.inner) || 0)) {
+        badPara = paraAt(bodySpans, bq.index);
+        break;
+      }
+    }
+    failDiag('正文中文引语数量与来源不一致', 'quote_count', badPara ? 'paragraph' : 'whole', badPara);
+  }
+
+  const innerMatch = matchBodyQuotesToSource(srcQuotes, bodyQuotes, body, payload.style, false);
+  if (!innerMatch) {
+    for (const bq of bodyQuotes) {
+      if (!srcInnerSet.has(bq.inner)) {
+        const pNo = paraAt(bodySpans, bq.index);
+        failDiag('正文中文引语须逐字保留原文含标点与顺序', 'quote_mismatch', pNo ? 'paragraph' : 'whole', pNo);
+      }
+    }
+    const mainCount = new Map();
+    for (const sq of mainSrcQuotes) mainCount.set(sq.inner, (mainCount.get(sq.inner) || 0) + 1);
+    const allCount = new Map();
+    for (const sq of srcQuotes) allCount.set(sq.inner, (allCount.get(sq.inner) || 0) + 1);
+    const bodyCount = new Map();
+    for (const bq of bodyQuotes) bodyCount.set(bq.inner, (bodyCount.get(bq.inner) || 0) + 1);
+    for (const [inner, need] of mainCount.entries()) {
+      if ((bodyCount.get(inner) || 0) < need) {
+        failDiag('正文中文引语数量与来源不一致', 'quote_count', 'whole');
+      }
+    }
+    const seen = new Map();
+    for (const bq of bodyQuotes) {
+      const next = (seen.get(bq.inner) || 0) + 1;
+      seen.set(bq.inner, next);
+      if (next > (allCount.get(bq.inner) || 0)) {
+        const pNo = paraAt(bodySpans, bq.index);
+        failDiag('正文中文引语数量与来源不一致', 'quote_count', pNo ? 'paragraph' : 'whole', pNo);
+      }
+    }
+    let badPara = null;
+    let si = 0;
+    for (const bq of bodyQuotes) {
+      while (si < srcQuotes.length && srcQuotes[si].inner !== bq.inner && srcQuotes[si].isBackground) si++;
+      if (si >= srcQuotes.length || srcQuotes[si].inner !== bq.inner) {
+        badPara = paraAt(bodySpans, bq.index);
+        break;
+      }
+      si++;
+    }
+    failDiag('正文中文引语须逐字保留原文含标点与顺序', 'quote_mismatch', badPara ? 'paragraph' : 'whole', badPara);
+  }
+
+  const speakerMatch = matchBodyQuotesToSource(srcQuotes, bodyQuotes, body, payload.style, true);
+  if (!speakerMatch) {
+    let badPara = null;
+    for (let i = 0; i < bodyQuotes.length; i++) {
+      const sq = srcQuotes[innerMatch[i]];
+      const bodySpk = speakerBefore(body, bodyQuotes[i].index, payload.style);
+      const ok = (sq.isBackground && !sq.speaker) ? !bodySpk : speakerCompatible(sq.speaker, bodySpk, payload.style);
+      if (!ok) {
+        badPara = paraAt(bodySpans, bodyQuotes[i].index);
+        break;
+      }
+    }
+    failDiag('对白归属与来源不一致', 'quote_speaker', badPara ? 'paragraph' : 'whole', badPara);
+  }
+
+  return { srcQuotes, bodyQuotes, titleQuotes };
 }
 
 function speakerBefore(text, index, style) {
@@ -402,7 +586,7 @@ export function validateFamilyStory(payload, story) {
   const srcFull = payload.materials.map(m => `${m.period} ${m.text}`).join('\n');
   validateFamilyTitle(title, srcFull);
   const srcPlain = stripQuotes(srcFull);
-  const srcQuotes = extractQuotes(srcFull);
+  const { srcQuotes, bodyQuotes } = validateFamilyQuotes(payload, title, body, bodySpans);
   const titleClean = title.replace(/[“”"「」『』]/g, '').trim();
   const titleIsQuote = Boolean(titleClean) && srcQuotes.some(q => (q.inner).includes(titleClean));
   const titlePlainCheck = titleIsQuote ? '' : stripQuotes(title);
@@ -467,7 +651,7 @@ export function validateFamilyStory(payload, story) {
     for (let i = 0; i < mainMaterials.length; i++) {
       const uniqRaw = mainMaterials.length > 1 ? [...toks[i]].filter(t => toks.every((s, j) => j === i || !s.has(t))) : [...toks[i]];
       const uniq = uniqRaw.length ? uniqRaw : [...toks[i]];
-      const match = matchMainMaterialInBody(mainMaterials[i], body, payload.style, bodyEvents, bodySpatial, uniq, matchState);
+      const match = matchMainMaterialInBody(mainMaterials[i], body, payload.style, bodyEvents, bodySpatial, uniq, matchState, bodyQuotes);
       if (!match.covered) {
         checkEventRepetition(payload, body, bodySpans);
         failDiag(mainMaterials.length > 1 ? `缺少第${i + 1}段主线内容` : '正文缺少主线内容', 'missing_main_content', 'whole', { mainIndex: i + 1 });
@@ -488,23 +672,7 @@ export function validateFamilyStory(payload, story) {
   }
   const bodyPlain = stripQuotes(body);
 
-  // 1. 引语逐字、次数、顺序、标题引用及对白归属校验
-  const bodyQuotes = extractQuotes(body, 'whole');
-  const titleQuotes = extractQuotes(title, 'title');
-  if (bodyQuotes.length !== srcQuotes.length) failDiag('正文中文引语数量与来源不一致', 'quote_count', 'whole');
-  const srcQuoteRawSet = new Set(srcQuotes.map(q => q.raw));
-  for (const tq of titleQuotes) {
-    if (!srcQuoteRawSet.has(tq.raw)) failDiag('标题引用内容与来源引语不一致', 'quote_mismatch', 'title');
-  }
-  for (let i = 0; i < srcQuotes.length; i++) {
-    const pNo = paraAt(bodySpans, bodyQuotes[i].index);
-    if (bodyQuotes[i].raw !== srcQuotes[i].raw) failDiag('正文中文引语须逐字保留原文含标点与顺序', 'quote_mismatch', pNo ? 'paragraph' : 'whole', pNo);
-    const srcSpk = speakerBefore(srcFull, srcQuotes[i].index, payload.style);
-    const bodySpk = speakerBefore(body, bodyQuotes[i].index, payload.style);
-    if (srcSpk && bodySpk && srcSpk !== bodySpk && !(payload.style === 'parent' && ((srcSpk === '我' && (bodySpk === '妈妈' || bodySpk === '爸爸')) || (bodySpk === '我' && (srcSpk === '妈妈' || srcSpk === '爸爸'))))) {
-      failDiag('对白归属与来源不一致', 'quote_speaker', pNo ? 'paragraph' : 'whole', pNo);
-    }
-  }
+  // 1. 引语校验已前置至主线覆盖校验前（validateFamilyQuotes）
 
   // 2. 时段合法性与顺序校验
   const allowedPeriods = new Set();
@@ -706,17 +874,20 @@ export function validateFamilyStory(payload, story) {
 function splitSentencesNoQuote(text) {
   const out = [];
   let cur = '';
-  let inQuote = false;
+  let expectedClose = null;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     cur += ch;
-    if (ch === '“' || ch === '「' || ch === '『') inQuote = true;
-    else if (ch === '”' || ch === '」' || ch === '』') inQuote = false;
-    else if (ch === '"') inQuote = !inQuote;
-    else if (!inQuote && /[。！？!?；;\n]/.test(ch)) {
-      const trimmed = cur.trim();
-      if (trimmed) out.push(trimmed);
-      cur = '';
+    if (expectedClose === null) {
+      if (Object.prototype.hasOwnProperty.call(QUOTE_OPEN_TO_CLOSE, ch)) {
+        expectedClose = QUOTE_OPEN_TO_CLOSE[ch];
+      } else if (/[。！？!?；;\n]/.test(ch)) {
+        const trimmed = cur.trim();
+        if (trimmed) out.push(trimmed);
+        cur = '';
+      }
+    } else if (ch === expectedClose) {
+      expectedClose = null;
     }
   }
   const tail = cur.trim();
@@ -760,6 +931,7 @@ export function resolveFamilyStory(payload, story) {
     }
     if (mainMaterials.length > 1) {
       const paras = body.split(/\n+/).map(p => p.trim()).filter(Boolean);
+      const rawMainJoined = mainMaterials.map(item => item.text.trim()).join('\n');
       if (paras.length === mainMaterials.length) {
         let keptCount = 0;
         const repaired = mainMaterials.map((item, idx) => {
@@ -773,11 +945,14 @@ export function resolveFamilyStory(payload, story) {
         });
         if (keptCount > 0) {
           const repairedBody = repaired.join('\n');
-          try { return validateFamilyStory(payload, { title, body: repairedBody }); } catch {}
-          try { return validateFamilyStory(payload, { title: safeTitle, body: repairedBody }); } catch {}
+          if (repairedBody.trim() !== rawMainJoined) {
+            try { return validateFamilyStory(payload, { title, body: repairedBody }); } catch {}
+            try { return validateFamilyStory(payload, { title: safeTitle, body: repairedBody }); } catch {}
+          }
         }
       }
-      if (preferredError?.diagnostic?.code === 'missing_main_content' || firstError?.diagnostic?.code === 'missing_main_content') {
+      const errCodes = new Set([preferredError?.diagnostic?.code, firstError?.diagnostic?.code]);
+      if (errCodes.has('missing_main_content') || errCodes.has('quote_count')) {
         const recovered = tryRecoverMissingMainMaterials(payload, mainMaterials, paras, title, safeTitle, makeSafeTitle);
         if (recovered) return recovered;
       }
@@ -1243,12 +1418,29 @@ function normFullCoverageText(text, style) {
   return s.replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
 }
 
-function matchMainMaterialInBody(material, body, style, bodyEvents, bodySpatial, uniqBigrams, matchState) {
-  const srcQuotes = extractQuotes(material.text);
+function matchMainMaterialInBody(material, body, style, bodyEvents, bodySpatial, uniqBigrams, matchState, bodyQuotes) {
+  const srcQuotes = scanQuotes(material.text, { strict: false });
+  let firstQuotePos = -1;
   if (srcQuotes.length > 0) {
-    const allQ = srcQuotes.every(q => body.includes(q.raw));
-    if (!allQ) {
-      return { covered: false, ambiguous: srcQuotes.some(q => body.includes(q.raw)) };
+    const bQuotes = Array.isArray(bodyQuotes) ? bodyQuotes : scanQuotes(body, { strict: false });
+    let cursor = 0;
+    let matchedQ = 0;
+    for (const sq of srcQuotes) {
+      let foundIdx = -1;
+      for (let k = cursor; k < bQuotes.length; k++) {
+        if (bQuotes[k].inner === sq.inner) {
+          foundIdx = k;
+          break;
+        }
+      }
+      if (foundIdx >= 0) {
+        if (firstQuotePos === -1) firstQuotePos = bQuotes[foundIdx].index;
+        matchedQ++;
+        cursor = foundIdx + 1;
+      }
+    }
+    if (matchedQ < srcQuotes.length) {
+      return { covered: false, ambiguous: matchedQ > 0 };
     }
   }
 
@@ -1325,7 +1517,7 @@ function matchMainMaterialInBody(material, body, style, bodyEvents, bodySpatial,
     return { covered: true, pos: pos >= 0 ? pos : 0 };
   }
   if (srcQuotes.length > 0) {
-    return { covered: true, pos: body.indexOf(srcQuotes[0].raw) };
+    return { covered: true, pos: firstQuotePos >= 0 ? firstQuotePos : 0 };
   }
   if (!uniqBigrams.length) return { covered: true, pos: 0 };
   const hitBigram = uniqBigrams.find(t => normActionBody.includes(t));
@@ -1411,6 +1603,7 @@ function tryRecoverMissingMainMaterials(payload, mainMaterials, paras, title, sa
     }
   }
   const repairedBody = repairedParts.join('\n');
+  if (repairedBody.trim() === mainMaterials.map(m => m.text.trim()).join('\n')) return null;
   try { return validateFamilyStory(payload, { title, body: repairedBody }); } catch {}
   try { return validateFamilyStory(payload, { title: safeTitle, body: repairedBody }); } catch {}
   return null;
