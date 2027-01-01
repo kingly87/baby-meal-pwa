@@ -248,9 +248,64 @@ export async function generateCuratedNarrativeDiary(facts,{style='parent',confir
 }
 
 // R81 family-v1 | scope: src/features/diary/ai-client.js (append)
+import {APP_VERSION} from '../../version.js';
 import {extractDiaryEvidence} from './writer.js';
 import {validateFamilyPayload,safeMaterial,validateFamilyStory,sanitizeFamilyDiagnostic,FAMILY_DIAGNOSTIC_LABELS} from './family.js';
-function formatFamilyDiagnosticMessage(raw,payload){
+const FAMILY_REVIEW_STAGES=new Set(['original','recovery','final','client']);
+const FAMILY_REVIEW_OUTCOMES=new Set(['accepted','repaired','rejected']);
+function sanitizeFamilyReview(raw,payload,expectedStatus){
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))return null;
+  if(Object.keys(raw).sort().join(',')!=='actual,code,expected,final,outcome,paragraph,sourceIds,stage')return null;
+  if(!FAMILY_REVIEW_STAGES.has(raw.stage)||!FAMILY_REVIEW_OUTCOMES.has(raw.outcome))return null;
+  if(expectedStatus==='failure'&&raw.outcome!=='rejected')return null;
+  if(expectedStatus==='success'&&raw.outcome==='rejected')return null;
+  if(typeof raw.code!=='string'||(raw.code!=='ok'&&!Object.hasOwn(FAMILY_DIAGNOSTIC_LABELS,raw.code)))return null;
+  if(!Number.isSafeInteger(raw.paragraph)||raw.paragraph<0||raw.paragraph>50)return null;
+  if(!Array.isArray(raw.sourceIds)||raw.sourceIds.length>10)return null;
+  const validIds=new Set(Array.isArray(payload?.materials)?payload.materials.map(m=>m?.id).filter(Boolean):[]);
+  const sourceIds=[];
+  for(const id of raw.sourceIds){
+    if(typeof id!=='string'||!validIds.has(id))return null;
+    if(!sourceIds.includes(id))sourceIds.push(id);
+  }
+  for(const key of ['expected','actual','final']){
+    if(!Number.isSafeInteger(raw[key])||raw[key]<0||raw[key]>2600)return null;
+  }
+  return {stage:raw.stage,outcome:raw.outcome,code:raw.code,paragraph:raw.paragraph,sourceIds,expected:raw.expected,actual:raw.actual,final:raw.final};
+}
+function parseFamilyReviewHeader(response,payload,expectedStatus){
+  try{
+    const rawHeader=response?.headers?.get?.('X-Diary-Review');
+    if(typeof rawHeader!=='string'||!rawHeader||rawHeader.length>2048)return null;
+    return sanitizeFamilyReview(JSON.parse(rawHeader),payload,expectedStatus);
+  }catch{return null}
+}
+function emitFamilyReview(onReview,review){
+  if(typeof onReview!=='function'||!review)return;
+  try{onReview({...review,version:APP_VERSION})}catch{}
+}
+function buildClientFailureReview(err,payload,headerReview){
+  const diag=sanitizeFamilyDiagnostic(err?.diagnostic);
+  const code=diag?.code&&Object.hasOwn(FAMILY_DIAGNOSTIC_LABELS,diag.code)?diag.code:'invalid_structure';
+  const paragraph=diag?.scope==='paragraph'&&Number.isSafeInteger(diag.paragraph)&&diag.paragraph>=0&&diag.paragraph<=50?diag.paragraph:0;
+  let sourceIds=[];
+  if(diag?.code==='missing_main_content'&&Number.isSafeInteger(diag.mainIndex)){
+    const mainMaterials=Array.isArray(payload?.materials)?payload.materials.filter(m=>m&&m.background!==true):[];
+    const target=mainMaterials[diag.mainIndex-1];
+    if(typeof target?.id==='string')sourceIds=[target.id];
+  }
+  return sanitizeFamilyReview({
+    stage:'client',
+    outcome:'rejected',
+    code,
+    paragraph,
+    sourceIds,
+    expected:headerReview?.expected??0,
+    actual:headerReview?.actual??0,
+    final:0
+  },payload,'failure');
+}
+function formatFamilyDiagnosticMessage(raw,payload,{includeExcerpt=true}={}){
   const diag=sanitizeFamilyDiagnostic(raw);
   if(!diag)return '';
   const label=FAMILY_DIAGNOSTIC_LABELS[diag.code];
@@ -262,7 +317,7 @@ function formatFamilyDiagnosticMessage(raw,payload){
     if(!Number.isSafeInteger(diag.mainIndex)||diag.mainIndex<1||diag.mainIndex>mainMaterials.length)return '';
     const target=mainMaterials[diag.mainIndex-1];
     const period=typeof target?.period==='string'&&target.period.trim()?target.period.trim():'当日';
-    const rawText=typeof target?.text==='string'?target.text.replace(/\s+/g,' ').trim():'';
+    const rawText=includeExcerpt&&typeof target?.text==='string'?target.text.replace(/\s+/g,' ').trim():'';
     const excerpt=rawText.length>24?rawText.slice(0,24)+'…':rawText;
     const detail=excerpt?`（${period}：${excerpt}）`:`（${period}）`;
     return `AI 草稿全文 · ${label}（${diag.code}），遗漏第 ${diag.mainIndex} 条主线${detail}。原稿保留。`;
@@ -422,7 +477,7 @@ export function buildFamilyPayload(facts,{style='parent'}={}){
   const materials=chosen.map((item,index)=>({id:'e'+(index+1),period:item.period,text:item.text,...(item.background?{background:true}:{})}));
   return validateFamilyPayload({protocol:'family-v1',style,materials});
 }
-export async function generateFamilyDiary(facts,{style='parent',confirm=globalThis.confirm,config=readAiConfig(),fetcher=globalThis.fetch}={}){
+export async function generateFamilyDiary(facts,{style='parent',confirm=globalThis.confirm,config=readAiConfig(),fetcher=globalThis.fetch,onReview}={}){
   if(!config)throw new Error('请先在「文风与更多」配置 AI 日记服务地址和访问码。');
   const payload=buildFamilyPayload(facts,{style});
   const normalized=validateAiConfig(config);
@@ -437,7 +492,7 @@ export async function generateFamilyDiary(facts,{style='parent',confirm=globalTh
   try{response=await fetcher(normalized.endpoint,{method:'POST',redirect:'error',credentials:'omit',headers:{'Content-Type':'application/json','Authorization':'Bearer '+normalized.token},body:requestBody,signal:AbortSignal.timeout(45000)})}
   catch{throw new Error('AI 服务暂时无法连接，原稿保留。')}
   if(!response.ok){
-    const {error,diagnostic}=await response.json().catch(()=>null)||{};
+    const {error,diagnostic,review}=await response.json().catch(()=>null)||{};
     if(response.status===400)throw new Error('日记请求内容未通过校验，原稿保留。');
     if(response.status===403&&error==='access')throw new Error('日记访问码不正确，请检查 AI 服务设置。');
     if(response.status===403&&error==='origin')throw new Error('当前页面未获日记服务授权。');
@@ -449,7 +504,11 @@ export async function generateFamilyDiary(facts,{style='parent',confirm=globalTh
     if(response.status===422&&error==='incomplete')throw new Error('AI 生成内容不完整，原稿保留。');
     if(response.status===422&&error==='invalid_json')throw new Error('AI 返回格式未通过校验，原稿保留。');
     if(response.status===422&&error==='privacy_check')throw new Error('AI 生成内容未通过隐私校验，原稿保留。');
-    if(response.status===422&&error==='story_check')throw new Error(formatFamilyDiagnosticMessage(diagnostic,payload)||'AI 生成内容未通过事实校验，原稿保留。');
+    if(response.status===422&&error==='story_check'){
+      const failureReview=parseFamilyReviewHeader(response,payload,'failure')||sanitizeFamilyReview(review,payload,'failure');
+      emitFamilyReview(onReview,failureReview);
+      throw new Error(formatFamilyDiagnosticMessage(diagnostic,payload,{includeExcerpt:typeof onReview!=='function'})||'AI 生成内容未通过事实校验，原稿保留。');
+    }
     if(response.status===422)throw new Error('AI 生成内容未通过安全与事实校验，原稿保留。');
     throw new Error('AI 服务暂时不可用，原稿保留。');
   }
@@ -457,8 +516,14 @@ export async function generateFamilyDiary(facts,{style='parent',confirm=globalTh
   if(!envelope||typeof envelope!=='object'||Array.isArray(envelope))throw new Error('AI 家庭日记协议不匹配，原稿保留。');
   const envelopeKeys=Object.keys(envelope).sort();
   if(envelopeKeys.length!==3||envelopeKeys[0]!=='body'||envelopeKeys[1]!=='protocol'||envelopeKeys[2]!=='title'||envelope.protocol!==payload.protocol)throw new Error('AI 家庭日记协议不匹配，原稿保留。');
+  const headerReview=parseFamilyReviewHeader(response,payload,'success');
   let story;
   try{story=validateFamilyStory(payload,{title:envelope.title,body:envelope.body})}
-  catch(err){if(err?.code==='privacy_check'||/隐私|privacy/i.test(String(err?.message||'')))throw new Error('AI 生成内容未通过隐私校验，原稿保留。');throw new Error(formatFamilyDiagnosticMessage(err?.diagnostic,payload)||'AI 生成内容未通过安全与事实校验，原稿保留。')}
+  catch(err){
+    if(err?.code==='privacy_check'||/隐私|privacy/i.test(String(err?.message||'')))throw new Error('AI 生成内容未通过隐私校验，原稿保留。');
+    emitFamilyReview(onReview,buildClientFailureReview(err,payload,headerReview));
+    throw new Error(formatFamilyDiagnosticMessage(err?.diagnostic,payload,{includeExcerpt:typeof onReview!=='function'})||'AI 生成内容未通过安全与事实校验，原稿保留。');
+  }
+  emitFamilyReview(onReview,headerReview);
   return {title:story.title,body:story.body,style:payload.style,origin:'family-ai'};
 }

@@ -326,21 +326,10 @@ function matchBodyQuotesToSource(srcQuotes, bodyQuotes, bodyText, style, require
   return solve(0, 0);
 }
 
-function validateFamilyQuotes(payload, title, body, bodySpans) {
-  const srcQuotes = [];
-  for (let i = 0; i < payload.materials.length; i++) {
-    const mat = payload.materials[i];
-    const qs = extractQuotes(mat.text, 'whole');
-    for (const q of qs) {
-      srcQuotes.push({
-        ...q,
-        matIdx: i,
-        isBackground: mat.background === true,
-        speaker: speakerBefore(mat.text, q.index, payload.style)
-      });
-    }
-  }
-  const mainSrcQuotes = srcQuotes.filter(q => !q.isBackground);
+function validateFamilyQuotes(payload, title, body, bodySpans, sourceIndex) {
+  const index = sourceIndex || buildFamilySourceIndex(payload);
+  const srcQuotes = index.quotes;
+  const mainSrcQuotes = index.mainQuotes;
   const titleQuotes = extractQuotes(title, 'title');
   const bodyQuotes = extractQuotes(body, 'whole', undefined, bodySpans);
 
@@ -572,7 +561,7 @@ export function safeMaterial(text, babyName) {
   return out;
 }
 
-function validateFamilyStoryFacts(payload, story) {
+function validateFamilyStoryFacts(payload, story, sourceIndex) {
   validateFamilyPayload(payload);
   if (!isPlainObject(story) || !hasExactKeys(story, ['title', 'body'])) {
     failDiag('故事结构仅允许包含title与body', 'invalid_structure', 'whole');
@@ -590,7 +579,8 @@ function validateFamilyStoryFacts(payload, story) {
   const srcFull = payload.materials.map(m => `${m.period} ${m.text}`).join('\n');
   validateFamilyTitle(title, srcFull);
   const srcPlain = stripQuotes(srcFull);
-  const { srcQuotes, bodyQuotes } = validateFamilyQuotes(payload, title, body, bodySpans);
+  const index = sourceIndex || buildFamilySourceIndex(payload);
+  const { srcQuotes, bodyQuotes } = validateFamilyQuotes(payload, title, body, bodySpans, index);
   const titleClean = title.replace(/[“”"「」『』]/g, '').trim();
   const titleIsQuote = Boolean(titleClean) && srcQuotes.some(q => (q.inner).includes(titleClean));
   const titlePlainCheck = titleIsQuote ? '' : stripQuotes(title);
@@ -643,6 +633,8 @@ function validateFamilyStoryFacts(payload, story) {
       }
     }
   }
+
+  checkSpatialEvidence(payload, title, body, bodySpans);
 
   const mainMaterials = payload.materials.filter(m => m.background !== true);
   if (!mainMaterials.length) failDiag('缺少主线素材', 'missing_main_content', 'whole');
@@ -875,8 +867,8 @@ function validateFamilyStoryFacts(payload, story) {
   return { title, body };
 }
 
-export function validateFamilyStory(payload, story) {
-  const verified = validateFamilyStoryFacts(payload, story);
+export function validateFamilyStory(payload, story, sourceIndex) {
+  const verified = validateFamilyStoryFacts(payload, story, sourceIndex);
   const bodySpans = getParagraphSpans(verified.body);
   validateNarrativeQuality(payload, verified.body, bodySpans);
   validateBackgroundCoverage(payload, verified.body);
@@ -1664,11 +1656,13 @@ const BG_PLAN_RE = /(?:计划|待吃|预计|安排|准备吃|勾选)/;
 const BG_MILK_AMOUNT_RE = /喝了?\s*(\d+(?:\.\d+)?)\s*(?:ml|毫升)\s*奶/i;
 const BG_MILK_RE = /喝了?奶/g;
 const BG_MEAL_RE = /^(早餐|午餐|晚餐|加餐)?吃了(.+)/;
-const BG_SLEEP_RE = /(?:小睡|午睡|打盹|夜觉|夜睡|夜间睡|夜里睡|晚上睡|晚觉|睡醒|醒来|醒了|起床|入睡|睡着|睡下|睡了|开始睡|睡觉|睡眠)/;
-const BG_SLEEP_NAP_RE = /(?:小睡|午睡|打盹)/;
+const BG_SLEEP_RE = /(?:小睡|午睡|午觉|打盹|夜觉|夜睡|夜间睡|夜里睡|晚上睡|晚觉|睡醒|醒来|醒了|起床|入睡|睡着|睡下|睡了|开始睡|睡觉|睡眠)/;
+const BG_SLEEP_NAP_RE = /(?:小睡|午睡|午觉|打盹)/;
 const BG_SLEEP_NIGHT_RE = /(?:夜觉|夜睡|夜间睡|夜里睡|晚上睡|晚觉)/;
 const BG_SLEEP_WAKE_RE = /(?:睡醒|醒来|醒了|起床)/;
 const BG_SLEEP_START_RE = /(?:入睡|睡着|睡下|睡了|开始睡|开始夜间睡|开始小睡|开始午睡|睡觉|睡眠)/;
+const BG_SLEEP_NAP_COMPLETED_RE = /(?:睡了(?:个|一)?(?:午觉|午睡|小睡)|(?:午睡|小睡)了|打(?:了|了个)?盹)/;
+const BG_SLEEP_START_ONLY_RE = /(?:开始|入睡|睡着|睡下)/;
 
 function classifySleepText(text) {
   const s = String(text || '');
@@ -1828,7 +1822,14 @@ function findBackgroundCandidates(bg, plainBody, allBgItems) {
       const { sleepType: cType, sleepPhase: cPhase } = classifySleepText(clause);
       if (bg.sleepType === 'nap' && cType === 'night') continue;
       if (bg.sleepType === 'night' && cType === 'nap') continue;
-      if (bg.sleepPhase && cPhase !== bg.sleepPhase) continue;
+      if (bg.sleepPhase && cPhase !== bg.sleepPhase) {
+        const allowCompletedNap = bg.sleepType === 'nap'
+          && bg.sleepPhase === 'wake'
+          && cType === 'nap'
+          && BG_SLEEP_NAP_COMPLETED_RE.test(clause)
+          && !BG_SLEEP_START_ONLY_RE.test(clause);
+        if (!allowCompletedNap) continue;
+      }
       cands.push({ start: m.index, end: m.index + clause.length });
     }
     return cands;
@@ -2241,4 +2242,825 @@ function enrichMissingBackgrounds(payload, body) {
     rebuilt += formatBackgroundParagraph(afterLast);
   }
   return rebuilt;
+}
+
+// R91: unified source index, safe quote repair & resolveFamilyWithReview (zero lookbehind)
+const REVIEW_STAGES = new Set(['original', 'recovery', 'final', 'client']);
+const REVIEW_OUTCOMES = new Set(['accepted', 'repaired', 'rejected']);
+const REVIEW_MAX_COUNT = 2600;
+const REVIEW_MAX_SOURCE_IDS = 10;
+
+function buildFamilySourceIndex(payload) {
+  const materials = Array.isArray(payload?.materials) ? payload.materials : [];
+  const style = payload?.style || 'parent';
+  const items = [];
+  const quotes = [];
+  const byId = new Map();
+
+  for (let i = 0; i < materials.length; i++) {
+    const mat = materials[i];
+    const id = mat.id;
+    const isBackground = mat.background === true;
+    const matQuotes = extractQuotes(mat.text, 'whole').map(q => {
+      const entry = {
+        ...q,
+        quoteIndex: quotes.length,
+        sourceId: id,
+        matIdx: i,
+        isBackground,
+        speaker: speakerBefore(mat.text, q.index, style)
+      };
+      quotes.push(entry);
+      return entry;
+    });
+    const item = {
+      id,
+      order: i,
+      period: mat.period,
+      background: isBackground,
+      text: mat.text,
+      facts: {
+        quants: extractQuants(mat.text),
+        events: extractEventsFromText(mat.text, style, false),
+        spatial: extractSpatialRelations(mat.text),
+        bigrams: orderBigrams(mat.text)
+      },
+      quotes: matQuotes
+    };
+    items.push(item);
+    byId.set(id, item);
+  }
+
+  return {
+    items,
+    mainItems: items.filter(it => !it.background),
+    bgItems: items.filter(it => it.background),
+    quotes,
+    mainQuotes: quotes.filter(q => !q.isBackground),
+    byId
+  };
+}
+
+function isPrivacyError(err) {
+  if (!err) return false;
+  if (err.code === 'privacy_check') return true;
+  const msg = String(err.message || '');
+  return /个人隐私信息|私密健康信息|指令注入内容|敏感内容|敏感或不允许的内容/.test(msg);
+}
+
+function clampReviewInt(v, max) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.min(max, Math.floor(n));
+}
+
+function normalizeReviewSourceIds(sourceIds, validIds) {
+  if (!Array.isArray(sourceIds)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const id of sourceIds) {
+    if (typeof id !== 'string' || !/^e(?:[1-9]|10)$/.test(id)) continue;
+    if (validIds && !validIds.has(id)) continue;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= REVIEW_MAX_SOURCE_IDS) break;
+  }
+  return out;
+}
+
+function buildFamilyReview({ stage, outcome, code, paragraph = 0, sourceIds = [], expected = 0, actual = 0, final = 0 }, validIds) {
+  const safeStage = REVIEW_STAGES.has(stage) ? stage : 'final';
+  const safeOutcome = REVIEW_OUTCOMES.has(outcome) ? outcome : 'rejected';
+  const safeCode = code === 'ok' || Object.prototype.hasOwnProperty.call(FAMILY_DIAGNOSTIC_LABELS, code)
+    ? code
+    : 'invalid_structure';
+  return {
+    stage: safeStage,
+    outcome: safeOutcome,
+    code: safeCode,
+    paragraph: clampReviewInt(paragraph, MAX_DIAGNOSTIC_PARAGRAPH),
+    sourceIds: normalizeReviewSourceIds(sourceIds, validIds),
+    expected: clampReviewInt(expected, REVIEW_MAX_COUNT),
+    actual: clampReviewInt(actual, REVIEW_MAX_COUNT),
+    final: safeOutcome === 'rejected' ? 0 : clampReviewInt(final, REVIEW_MAX_COUNT)
+  };
+}
+
+const EXPLICIT_SPEAKER_ROLE_PAT = [...ROLES, '宝宝', '我', '你'].join('|');
+const EXPLICIT_SPEAKER_LEAD_PAT = '(?:(?:凌晨|早上|早晨|清晨|上午|中午|午间|下午|午后|傍晚|黄昏|晚上|夜晚|夜里|深夜|半夜|今天|当日|又|再|也|便|就|于是|然后|接着|随后|这时|此时|刚才|刚刚)\\s*)*';
+const EXPLICIT_SPEAKER_MANNER_PAT = '(?:又|也|还|再|便|就|刚|正|(?:轻声|轻轻|小声|低声|柔声|大声|高声|慢慢|缓缓|连忙|赶忙|赶紧|顺口|随口|温和|温柔|耐心|认真|仔细|好奇|关切|微笑|笑眯眯|笑盈盈|乐呵呵|笑着|微笑着)(?:地)?)';
+const EXPLICIT_SPEAKER_VERB_PAT = '(?:说道|问道|喊道|叫道|笑道|答道|回道|念道|唱道|讲道|回答|回应|嘀咕|念叨|嘟囔|说|问|喊|叫|念|唱|答|讲|嚷)(?:了|着|完|过)?(?:一句|一声|几句|句|声)?';
+const EXPLICIT_SPEAKER_VERB_RE = new RegExp(
+  `^${EXPLICIT_SPEAKER_LEAD_PAT}(${EXPLICIT_SPEAKER_ROLE_PAT})(?:\\s*${EXPLICIT_SPEAKER_MANNER_PAT}){0,2}\\s*${EXPLICIT_SPEAKER_VERB_PAT}$`
+);
+const EXPLICIT_SPEAKER_COLON_RE = new RegExp(
+  `^${EXPLICIT_SPEAKER_LEAD_PAT}(${EXPLICIT_SPEAKER_ROLE_PAT})\\s*$`
+);
+
+function explicitSpeakerBefore(text, index, style) {
+  const before = String(text || '').slice(0, Math.max(0, index));
+  const tailM = before.match(/([：:，,\s]*)$/);
+  const tail = tailM ? tailM[1] : '';
+  const hasColon = /[：:]/.test(tail);
+  const beforeTail = before.slice(0, before.length - tail.length);
+  const clause = (beforeTail.split(/[。！？!?；;\n，,]/).pop() || '').trim();
+  if (!clause) return null;
+
+  let who = null;
+  const verbM = clause.match(EXPLICIT_SPEAKER_VERB_RE);
+  if (verbM) {
+    who = verbM[1];
+  } else if (hasColon) {
+    const colonM = clause.match(EXPLICIT_SPEAKER_COLON_RE);
+    if (colonM) who = colonM[1];
+  }
+  if (!who) return null;
+  if (who === '我') return style === 'baby' ? '宝宝' : '我';
+  return who === '你' ? '宝宝' : who;
+}
+
+function inferMissingQuoteAttribution(payload, sourceIndex, body) {
+  const empty = { sourceIds: [], ambiguous: false, totalDeficit: 0 };
+  if (!sourceIndex || typeof body !== 'string') return empty;
+  const style = payload?.style || 'parent';
+  const bodyQuotes = scanQuotes(body, { strict: false }).map(bq => ({
+    ...bq,
+    speaker: explicitSpeakerBefore(body, bq.index, style)
+  }));
+  const srcSpeakerOf = sq => {
+    const mat = sourceIndex.items[sq.matIdx];
+    return mat ? explicitSpeakerBefore(mat.text, sq.index, style) : null;
+  };
+
+  const mainByInner = new Map();
+  for (const sq of sourceIndex.mainQuotes) {
+    if (!mainByInner.has(sq.inner)) mainByInner.set(sq.inner, []);
+    mainByInner.get(sq.inner).push(sq);
+  }
+  const allByInner = new Map();
+  for (const sq of sourceIndex.quotes) {
+    if (!allByInner.has(sq.inner)) allByInner.set(sq.inner, []);
+    allByInner.get(sq.inner).push(sq);
+  }
+  const bodyByInner = new Map();
+  for (const bq of bodyQuotes) {
+    if (!bodyByInner.has(bq.inner)) bodyByInner.set(bq.inner, []);
+    bodyByInner.get(bq.inner).push(bq);
+  }
+
+  const provablyMissing = new Set();
+  let ambiguous = false;
+  let totalDeficit = 0;
+
+  for (const [inner, mainGroup] of mainByInner.entries()) {
+    const bodyGroup = bodyByInner.get(inner) || [];
+    const deficit = mainGroup.length - bodyGroup.length;
+    if (deficit <= 0) continue;
+    totalDeficit += deficit;
+
+    if (bodyGroup.length === 0) {
+      for (const sq of mainGroup) {
+        if (sq.sourceId) provablyMissing.add(sq.sourceId);
+      }
+      continue;
+    }
+
+    const allGroup = allByInner.get(inner) || [];
+    const m = allGroup.length;
+    const n = bodyGroup.length;
+    const matched = new Set();
+    let commonMissing = null;
+    const unionMissing = new Set();
+    let solutions = 0;
+    let capped = false;
+
+    const dfs = (bi, si) => {
+      if (capped) return;
+      if (bi === n) {
+        solutions++;
+        const curMissing = new Set();
+        for (let k = 0; k < m; k++) {
+          if (!allGroup[k].isBackground && !matched.has(k) && allGroup[k].sourceId) {
+            curMissing.add(allGroup[k].sourceId);
+            unionMissing.add(allGroup[k].sourceId);
+          }
+        }
+        if (commonMissing === null) {
+          commonMissing = curMissing;
+        } else {
+          for (const id of [...commonMissing]) {
+            if (!curMissing.has(id)) commonMissing.delete(id);
+          }
+        }
+        if (solutions >= 64) capped = true;
+        return;
+      }
+      if (m - si < n - bi) return;
+      const sq = allGroup[si];
+      const bq = bodyGroup[bi];
+      const srcSpk = srcSpeakerOf(sq);
+      const spkOk = (sq.isBackground && !srcSpk)
+        ? !bq.speaker
+        : speakerCompatible(srcSpk, bq.speaker, style);
+      if (spkOk) {
+        matched.add(si);
+        dfs(bi + 1, si + 1);
+        matched.delete(si);
+      }
+      dfs(bi, si + 1);
+    };
+
+    dfs(0, 0);
+    if (capped || solutions === 0 || !commonMissing || commonMissing.size === 0 || commonMissing.size !== unionMissing.size) {
+      ambiguous = true;
+    } else {
+      for (const id of commonMissing) provablyMissing.add(id);
+    }
+  }
+
+  const orderedIds = sourceIndex.items
+    .map(it => it.id)
+    .filter(id => provablyMissing.has(id));
+  return {
+    sourceIds: ambiguous ? [] : orderedIds,
+    ambiguous,
+    totalDeficit
+  };
+}
+
+function inferReviewSourceIds(err, payload, sourceIndex, body) {
+  const diag = err?.diagnostic;
+  const code = diag?.code;
+  if (code === 'missing_main_content' && Number.isSafeInteger(diag?.mainIndex)) {
+    const item = sourceIndex.mainItems[diag.mainIndex - 1];
+    return item ? [item.id] : [];
+  }
+  if (code === 'missing_background_coverage') {
+    const bgItems = getQualifyingBackgrounds(payload);
+    const matched = matchBackgroundsInBody(bgItems, body);
+    const missingIds = bgItems.filter(bg => !matched.has(bg.index)).map(bg => bg.id);
+    return missingIds;
+  }
+  if (code === 'quote_count' || code === 'quote_mismatch' || code === 'quote_speaker' || code === 'quote_unclosed') {
+    const bodyQuotes = scanQuotes(body, { strict: false });
+    if (code === 'quote_speaker') {
+      const innerMatch = matchBodyQuotesToSource(sourceIndex.quotes, bodyQuotes, body, payload.style, false);
+      if (innerMatch) {
+        const badIds = [];
+        for (let i = 0; i < bodyQuotes.length; i++) {
+          const sq = sourceIndex.quotes[innerMatch[i]];
+          const bodySpk = speakerBefore(body, bodyQuotes[i].index, payload.style);
+          const ok = (sq.isBackground && !sq.speaker) ? !bodySpk : speakerCompatible(sq.speaker, bodySpk, payload.style);
+          if (!ok && sq.sourceId) badIds.push(sq.sourceId);
+        }
+        if (badIds.length) return badIds;
+      }
+    }
+    const missing = inferMissingQuoteAttribution(payload, sourceIndex, body);
+    if (missing.totalDeficit > 0) {
+      return missing.ambiguous ? [] : missing.sourceIds;
+    }
+    const quoteSourceIds = [...new Set(sourceIndex.quotes.map(q => q.sourceId))];
+    if (quoteSourceIds.length === 1) return quoteSourceIds;
+    return [];
+  }
+  if (sourceIndex.items.length === 1) {
+    return [sourceIndex.items[0].id];
+  }
+  return [];
+}
+
+function inferMissingQuoteParagraph(err, payload, sourceIndex, body) {
+  if (err?.diagnostic?.code !== 'quote_count') return 0;
+  if (err?.diagnostic?.scope === 'paragraph') return err.diagnostic.paragraph || 0;
+  if (!sourceIndex || typeof body !== 'string' || !body.trim()) return 0;
+
+  const missing = inferMissingQuoteAttribution(payload, sourceIndex, body);
+  if (missing.ambiguous || missing.sourceIds.length !== 1) return 0;
+
+  const targetId = missing.sourceIds[0];
+  const targetItem = sourceIndex.byId.get(targetId);
+  if (!targetItem) return 0;
+
+  const spans = getParagraphSpans(body);
+  if (!spans.length) return 0;
+
+  const otherBigrams = new Set();
+  const otherQuants = new Set();
+  for (const it of sourceIndex.items) {
+    if (it.id === targetId) continue;
+    for (const bg of it.facts.bigrams) otherBigrams.add(bg);
+    for (const q of extractQuants(stripQuotes(it.text))) otherQuants.add(q);
+  }
+
+  const uniqueBigrams = [...targetItem.facts.bigrams].filter(bg => !otherBigrams.has(bg));
+  const uniqueQuants = [...new Set(extractQuants(stripQuotes(targetItem.text)))].filter(q => !otherQuants.has(q));
+  if (!uniqueBigrams.length && !uniqueQuants.length) return 0;
+
+  const matchedParas = [];
+  for (const span of spans) {
+    const spanPlain = stripQuotes(span.text);
+    const spanBigrams = orderBigrams(spanPlain);
+    const spanQuants = new Set(extractQuants(spanPlain));
+    let hits = 0;
+    for (const bg of uniqueBigrams) {
+      if (spanBigrams.has(bg)) hits++;
+    }
+    for (const q of uniqueQuants) {
+      if (spanQuants.has(q)) hits++;
+    }
+    if (hits > 0) matchedParas.push(span.paraNo);
+  }
+
+  return matchedParas.length === 1 ? matchedParas[0] : 0;
+}
+
+function repairSplitAdjacentQuotes(body, sourceIndex) {
+  let cur = body;
+  const srcInnerSet = new Set(sourceIndex.quotes.map(q => q.inner));
+  for (let pass = 0; pass < 8; pass++) {
+    const bqs = scanQuotes(cur, { strict: false });
+    if (bqs.length < 2) break;
+    let changed = false;
+    for (let i = 0; i < bqs.length - 1; i++) {
+      let mergedWithGap = bqs[i].inner;
+      let mergedNoGap = bqs[i].inner;
+      let matchedEnd = -1;
+      let matchedInner = '';
+      for (let j = i + 1; j < bqs.length; j++) {
+        const gap = cur.slice(bqs[j - 1].end, bqs[j].index);
+        if (/[\n]/.test(gap) || gap.length > 4 || !/^[\s，,、。！？!?；;]*$/.test(gap)) break;
+        mergedWithGap += gap + bqs[j].inner;
+        mergedNoGap += bqs[j].inner;
+        if (srcInnerSet.has(mergedWithGap)) {
+          matchedEnd = j;
+          matchedInner = mergedWithGap;
+          break;
+        }
+        if (srcInnerSet.has(mergedNoGap)) {
+          matchedEnd = j;
+          matchedInner = mergedNoGap;
+          break;
+        }
+      }
+      if (matchedEnd > i) {
+        cur = cur.slice(0, bqs[i].index) + bqs[i].open + matchedInner + bqs[i].close + cur.slice(bqs[matchedEnd].end);
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) break;
+  }
+  return cur;
+}
+
+const EMPHASIS_SPEECH_INTRO_RE = /(?:[：:]\s*$|(?:说道|问道|喊道|叫道|笑道|答道|回道|念道|唱道|讲道|说了句|问了句|喊了句|叫了句|念了句|说了一句|问了一句|喊了一句|叫了一句|嘀咕|念叨|嘟囔|回答|回应|说|问|喊|叫|哄|念|唱|答|回|道|讲|嚷)(?:了|着|完|一句|句|一声|声)?[：:，,\s]*$)/;
+
+function repairEmphasisQuotes(body, payload, sourceIndex) {
+  const bqs = scanQuotes(body, { strict: false });
+  if (!bqs.length) return body;
+  const style = payload.style;
+  const srcNonQuoteList = payload.materials.map(m => normFullCoverageText(stripQuotes(m.text), style));
+  const srcInnerSet = new Set(sourceIndex.quotes.map(q => q.inner));
+  let out = '';
+  let last = 0;
+  let changed = false;
+
+  const isEligibleEmphasis = bq => (
+    !srcInnerSet.has(bq.inner)
+    && bq.inner.length >= 1
+    && bq.inner.length <= 16
+    && !/[。！？!?\n]/.test(bq.inner)
+  );
+
+  const hasContinuousSourceContext = (startIdx, endIdx, mergedInner) => {
+    const normMerged = normFullCoverageText(mergedInner, style);
+    if (!normMerged) return false;
+    const beforeSeg = body.slice(Math.max(0, startIdx - 24), startIdx).split(/[。！？!?；;\n]/).pop() || '';
+    if (EMPHASIS_SPEECH_INTRO_RE.test(beforeSeg)) return false;
+
+    const leftRaw = body.slice(Math.max(0, startIdx - 12), startIdx).split(/[。！？!?；;\n，,：:“”"「」『』]/).pop() || '';
+    const rightRaw = (body.slice(endIdx, Math.min(body.length, endIdx + 12)).split(/[。！？!?；;\n，,：:“”"「」『』]/)[0]) || '';
+    const normLeft = normFullCoverageText(leftRaw, style);
+    const normRight = normFullCoverageText(rightRaw, style);
+    const leftProbe = normLeft ? normLeft.slice(-Math.min(normLeft.length, 2)) : '';
+    const rightProbe = normRight ? normRight.slice(0, Math.min(normRight.length, 2)) : '';
+    if (!leftProbe && !rightProbe) return false;
+
+    for (const srcNorm of srcNonQuoteList) {
+      if (!srcNorm.includes(normMerged)) continue;
+      if (leftProbe && srcNorm.includes(leftProbe + normMerged)) return true;
+      if (rightProbe && srcNorm.includes(normMerged + rightProbe)) return true;
+    }
+    return false;
+  };
+
+  for (let i = 0; i < bqs.length; i++) {
+    const bq = bqs[i];
+    if (!isEligibleEmphasis(bq)) continue;
+
+    if (i + 1 < bqs.length && bqs[i + 1].index === bq.end && isEligibleEmphasis(bqs[i + 1])) {
+      const merged = bq.inner + bqs[i + 1].inner;
+      if (merged.length <= 16 && hasContinuousSourceContext(bq.index, bqs[i + 1].end, merged)) {
+        out += body.slice(last, bq.index) + merged;
+        last = bqs[i + 1].end;
+        changed = true;
+        i++;
+        continue;
+      }
+    }
+
+    if (hasContinuousSourceContext(bq.index, bq.end, bq.inner)) {
+      out += body.slice(last, bq.index) + bq.inner;
+      last = bq.end;
+      changed = true;
+    }
+  }
+  if (!changed) return body;
+  out += body.slice(last);
+  return out;
+}
+
+function repairDuplicateAdjacentQuotes(body, sourceIndex) {
+  let cur = body;
+  const allowedCount = new Map();
+  for (const sq of sourceIndex.quotes) {
+    allowedCount.set(sq.inner, (allowedCount.get(sq.inner) || 0) + 1);
+  }
+  for (let pass = 0; pass < 8; pass++) {
+    const bqs = scanQuotes(cur, { strict: false });
+    if (bqs.length < 2) break;
+    const bodyCount = new Map();
+    for (const bq of bqs) bodyCount.set(bq.inner, (bodyCount.get(bq.inner) || 0) + 1);
+    let changed = false;
+    for (let i = 0; i < bqs.length - 1; i++) {
+      const a = bqs[i];
+      const b = bqs[i + 1];
+      if (a.inner !== b.inner) continue;
+      if ((bodyCount.get(a.inner) || 0) <= (allowedCount.get(a.inner) || 0)) continue;
+      const between = cur.slice(a.end, b.index);
+      let cutStart = a.end;
+      let cutEnd = b.end;
+      if (/^[\s，,。！？!?；;]*$/.test(between)) {
+        if (/[。！？!?]/.test(cur[cutEnd] || '') && /[。！？!?]/.test(a.inner.slice(-1))) cutEnd++;
+        cur = cur.slice(0, cutStart) + cur.slice(cutEnd);
+        changed = true;
+        break;
+      }
+      if (!/\n/.test(between) && between.length <= 16) {
+        const afterA = cur.slice(a.end, b.index);
+        const leadPunctM = afterA.match(/^([。！？!?；;，,\s]*)/);
+        const keepPunct = leadPunctM ? leadPunctM[1] : '';
+        const introPart = afterA.slice(keepPunct.length);
+        const isRepeatIntro = /^(?:(?:妈妈|爸爸|奶奶|爷爷|外婆|外公|姥姥|姥爷|阿姨|叔叔|姑姑|舅舅|哥哥|姐姐|弟弟|妹妹|老师|医生|宝宝|我|你|他|她)?(?:又|也|还|再)?[^，。！？!?；;\n]{0,6}(?:说|问|喊|叫|笑|哄|念|唱|嘀咕|答|回|道|讲)[了着道]?[：:，,\s]*)$/.test(introPart);
+        if (isRepeatIntro) {
+          cutStart = a.end + keepPunct.length;
+          if (cur[cutEnd] && /[。！？!?]/.test(cur[cutEnd]) && keepPunct.trim()) cutEnd++;
+          cur = cur.slice(0, cutStart) + cur.slice(cutEnd);
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) break;
+  }
+  return cur;
+}
+
+function repairMissingQuotesByUniqueAnchor(body, payload, sourceIndex) {
+  let cur = body;
+  const mainQuotes = sourceIndex.mainQuotes;
+  if (!mainQuotes.length) return cur;
+
+  const anchorActorPat = [...ROLES, '宝宝', '我', '你'].join('|');
+  const anchorRe = new RegExp(`(${anchorActorPat})([^，。！？!?；;\\n]{0,6}?(?:说|问|喊|叫|笑|哄|念|唱|嘀咕|答|回|道|讲)(?:了|着|道|完)?)([：:，,。！？!?]?)`, 'g');
+
+  for (let pass = 0; pass < mainQuotes.length; pass++) {
+    const bqs = scanQuotes(cur, { strict: false });
+    const matchedPos = new Array(mainQuotes.length).fill(-1);
+    let bi = 0;
+    for (let mi = 0; mi < mainQuotes.length; mi++) {
+      for (let k = bi; k < bqs.length; k++) {
+        if (bqs[k].inner === mainQuotes[mi].inner) {
+          matchedPos[mi] = k;
+          bi = k + 1;
+          break;
+        }
+      }
+    }
+    const missingIdx = matchedPos.findIndex(pos => pos === -1);
+    if (missingIdx === -1) break;
+
+    const sq = mainQuotes[missingIdx];
+    if (!sq.speaker) break;
+
+    let searchStart = 0;
+    for (let j = missingIdx - 1; j >= 0; j--) {
+      if (matchedPos[j] !== -1) {
+        searchStart = bqs[matchedPos[j]].end;
+        break;
+      }
+    }
+    let searchEnd = cur.length;
+    for (let j = missingIdx + 1; j < mainQuotes.length; j++) {
+      if (matchedPos[j] !== -1) {
+        searchEnd = bqs[matchedPos[j]].index;
+        break;
+      }
+    }
+    if (searchStart > searchEnd) break;
+
+    const slice = cur.slice(searchStart, searchEnd);
+    const candidates = [];
+    anchorRe.lastIndex = 0;
+    let m;
+    while ((m = anchorRe.exec(slice))) {
+      const absStart = searchStart + m.index;
+      const absEnd = absStart + m[0].length;
+      const insideQuote = bqs.some(q => absStart >= q.index && absStart < q.end);
+      if (insideQuote) continue;
+      const nextCh = cur[absEnd] || '';
+      if (Object.prototype.hasOwnProperty.call(QUOTE_OPEN_TO_CLOSE, nextCh)) continue;
+      const rawWho = m[1];
+      const normWho = rawWho === '我' ? (payload.style === 'baby' ? '宝宝' : '我') : (rawWho === '你' ? '宝宝' : rawWho);
+      if (!speakerCompatible(sq.speaker, normWho, payload.style)) continue;
+      candidates.push({
+        start: absStart,
+        end: absEnd,
+        prefix: m[1] + m[2],
+        punct: m[3] || ''
+      });
+    }
+
+    if (candidates.length !== 1) break;
+    const cand = candidates[0];
+    const quoteText = `“${sq.inner}”`;
+    const innerEndsSentence = /[。！？!?]$/.test(sq.inner);
+    let replacement;
+    if (cand.punct === '：' || cand.punct === ':') {
+      replacement = `${cand.prefix}${cand.punct}${quoteText}`;
+    } else if (cand.punct === '。' && innerEndsSentence) {
+      replacement = `${cand.prefix}：${quoteText}`;
+    } else if (cand.punct) {
+      replacement = `${cand.prefix}：${quoteText}${cand.punct}`;
+    } else {
+      replacement = `${cand.prefix}：${quoteText}`;
+    }
+    cur = cur.slice(0, cand.start) + replacement + cur.slice(cand.end);
+  }
+  return cur;
+}
+
+function tryRepairQuotesSafely(payload, sourceIndex, body) {
+  let cur = body;
+  cur = repairSplitAdjacentQuotes(cur, sourceIndex);
+  cur = repairEmphasisQuotes(cur, payload, sourceIndex);
+  cur = repairDuplicateAdjacentQuotes(cur, sourceIndex);
+  cur = repairMissingQuotesByUniqueAnchor(cur, payload, sourceIndex);
+  return cur;
+}
+
+export function resolveFamilyWithReview(payload, story) {
+  validateFamilyPayload(payload);
+  const sourceIndex = buildFamilySourceIndex(payload);
+  const validIds = new Set(sourceIndex.items.map(it => it.id));
+  const expected = sourceIndex.mainQuotes.length;
+
+  if (!isPlainObject(story) || !hasExactKeys(story, ['title', 'body']) || typeof story.title !== 'string' || typeof story.body !== 'string') {
+    const error = new Error('故事结构无效');
+    error.code = 'invalid_json';
+    error.review = buildFamilyReview({
+      stage: 'original',
+      outcome: 'rejected',
+      code: 'invalid_structure',
+      paragraph: 0,
+      sourceIds: sourceIndex.items.length === 1 ? [sourceIndex.items[0].id] : [],
+      expected,
+      actual: 0,
+      final: 0
+    }, validIds);
+    throw error;
+  }
+
+  const title = story.title.trim();
+  const body = story.body.trim();
+  if (!title || !body) {
+    const error = new Error('故事标题或正文为空');
+    error.code = 'invalid_json';
+    error.review = buildFamilyReview({
+      stage: 'original',
+      outcome: 'rejected',
+      code: 'invalid_structure',
+      paragraph: 0,
+      sourceIds: sourceIndex.items.length === 1 ? [sourceIndex.items[0].id] : [],
+      expected,
+      actual: 0,
+      final: 0
+    }, validIds);
+    throw error;
+  }
+
+  if (!safeMaterial(title) || !safeMaterial(body)) {
+    const error = new Error('故事未通过安全与事实校验');
+    error.code = 'privacy_check';
+    throw error;
+  }
+
+  const actual = scanQuotes(body, { strict: false }).length;
+
+  try {
+    const verified = validateFamilyStory(payload, { title, body }, sourceIndex);
+    const finalCount = scanQuotes(verified.body, { strict: false }).length;
+    return {
+      story: verified,
+      review: buildFamilyReview({
+        stage: 'original',
+        outcome: 'accepted',
+        code: 'ok',
+        paragraph: 0,
+        sourceIds: sourceIndex.items.map(it => it.id),
+        expected,
+        actual,
+        final: finalCount
+      }, validIds)
+    };
+  } catch (firstError) {
+    if (isPrivacyError(firstError)) throw firstError;
+
+    const firstCode = firstError?.diagnostic?.code || 'invalid_structure';
+    let firstPara = firstError?.diagnostic?.scope === 'paragraph' ? firstError.diagnostic.paragraph : 0;
+    const firstSourceIds = inferReviewSourceIds(firstError, payload, sourceIndex, body);
+    if (firstCode === 'quote_count' && firstPara === 0) {
+      const inferredPara = inferMissingQuoteParagraph(firstError, payload, sourceIndex, body);
+      if (inferredPara >= 1) {
+        firstPara = inferredPara;
+        const nextDiag = sanitizeFamilyDiagnostic({ code: 'quote_count', scope: 'paragraph', paragraph: inferredPara });
+        if (nextDiag) firstError.diagnostic = nextDiag;
+      }
+    }
+
+    const mainMaterials = payload.materials.filter(item => item.background !== true);
+    const makeSafeTitle = item => (stripQuotes(item.text).split(/[。！？!?；;\n，,]+/).map(s => s.trim()).find(Boolean) || item.period || '今日记录').slice(0, 24);
+    const safeTitle = mainMaterials.length ? makeSafeTitle(mainMaterials[0]) : '今日记录';
+
+    let attemptedRecovery = false;
+    let finalFailure = null;
+
+    const finalizeCandidate = (candTitle, candBody) => {
+      try {
+        return {
+          story: validateFamilyStory(payload, { title: candTitle, body: candBody }, sourceIndex),
+          error: null,
+          body: candBody,
+          changed: candTitle !== title || candBody !== body
+        };
+      } catch (err) {
+        if (isPrivacyError(err)) throw err;
+        if (err?.diagnostic?.code === 'missing_background_coverage') {
+          const enriched = enrichMissingBackgrounds(payload, candBody);
+          if (enriched && enriched !== candBody) {
+            try {
+              return {
+                story: validateFamilyStory(payload, { title: candTitle, body: enriched }, sourceIndex),
+                error: null,
+                body: enriched,
+                changed: true
+              };
+            } catch (enrichErr) {
+              if (isPrivacyError(enrichErr)) throw enrichErr;
+              return { story: null, error: enrichErr, body: enriched, changed: true };
+            }
+          }
+        }
+        return { story: null, error: err, body: candBody, changed: candTitle !== title || candBody !== body };
+      }
+    };
+
+    const acceptRepaired = verified => ({
+      story: verified,
+      review: buildFamilyReview({
+        stage: 'recovery',
+        outcome: 'repaired',
+        code: firstCode,
+        paragraph: firstPara,
+        sourceIds: firstSourceIds.length ? firstSourceIds : sourceIndex.items.map(it => it.id),
+        expected,
+        actual,
+        final: scanQuotes(verified.body, { strict: false }).length
+      }, validIds)
+    });
+
+    // 1. 仅标题违规时，尝试使用安全标题
+    let titleCheckError = null;
+    if (firstError?.diagnostic?.scope === 'title') {
+      attemptedRecovery = true;
+      const titleRes = finalizeCandidate(safeTitle, body);
+      if (titleRes.story) return acceptRepaired(titleRes.story);
+      titleCheckError = titleRes.error;
+      if (titleRes.error) finalFailure = { error: titleRes.error, body: titleRes.body };
+    }
+
+    // 2. 仅缺背景覆盖时，按原机制补齐背景并全文严格复验
+    if (firstCode === 'missing_background_coverage') {
+      attemptedRecovery = true;
+      const bgRes1 = finalizeCandidate(title, body);
+      if (bgRes1.story) return acceptRepaired(bgRes1.story);
+      if (bgRes1.changed && bgRes1.error) {
+        finalFailure = { error: bgRes1.error, body: bgRes1.body };
+      } else {
+        const bgRes2 = finalizeCandidate(safeTitle, body);
+        if (bgRes2.story) return acceptRepaired(bgRes2.story);
+        if (bgRes2.changed && bgRes2.error) finalFailure = { error: bgRes2.error, body: bgRes2.body };
+      }
+    }
+
+    // 3. 引语数量/不匹配：仅允许安全规则修复，绝不走吞掉虚构对白的多段回退
+    if (firstCode === 'quote_count' || firstCode === 'quote_mismatch') {
+      attemptedRecovery = true;
+      const quoteRepairedBody = tryRepairQuotesSafely(payload, sourceIndex, body);
+      if (quoteRepairedBody && quoteRepairedBody !== body) {
+        const qRes1 = finalizeCandidate(title, quoteRepairedBody);
+        if (qRes1.story) return acceptRepaired(qRes1.story);
+        const qRes2 = finalizeCandidate(safeTitle, quoteRepairedBody);
+        if (qRes2.story) return acceptRepaired(qRes2.story);
+        finalFailure = { error: qRes1.error || qRes2.error, body: qRes1.body };
+      }
+    }
+
+    // 4. 遗漏整条主线：仍允许经 tryRecoverMissingMainMaterials 验证恢复
+    if ((firstCode === 'missing_main_content' || firstCode === 'quote_count') && mainMaterials.length > 1) {
+      attemptedRecovery = true;
+      const paras = body.split(/\n+/).map(p => p.trim()).filter(Boolean);
+      const recovered = tryRecoverMissingMainMaterials(payload, mainMaterials, paras, title, safeTitle, makeSafeTitle);
+      if (recovered) {
+        const mRes1 = finalizeCandidate(recovered.title, recovered.body);
+        if (mRes1.story) return acceptRepaired(mRes1.story);
+        const mRes2 = finalizeCandidate(safeTitle, recovered.body);
+        if (mRes2.story) return acceptRepaired(mRes2.story);
+        finalFailure = { error: mRes1.error || mRes2.error, body: mRes1.body };
+      }
+    }
+
+    // 5. R85 标题+附加虚构动作句局部恢复：仅对无引语冲突且确实 extra_action 的情况走旧 resolveFamilyStory 再严格复审
+    const effectiveBodyError = firstError?.diagnostic?.scope === 'title' ? titleCheckError : firstError;
+    if (effectiveBodyError?.diagnostic?.code === 'extra_action') {
+      let quotesOk = false;
+      try {
+        validateFamilyQuotes(payload, safeTitle, body, getParagraphSpans(body), sourceIndex);
+        quotesOk = true;
+      } catch {}
+      if (quotesOk) {
+        attemptedRecovery = true;
+        try {
+          const legacyRecovered = resolveFamilyStory(payload, { title, body });
+          if (legacyRecovered) {
+            const lRes = finalizeCandidate(legacyRecovered.title, legacyRecovered.body);
+            if (lRes.story) return acceptRepaired(lRes.story);
+            if (lRes.error) finalFailure = { error: lRes.error, body: lRes.body };
+          }
+        } catch (legacyErr) {
+          if (isPrivacyError(legacyErr)) throw legacyErr;
+        }
+      }
+    }
+
+    if (finalFailure && finalFailure.error) {
+      const rejErr = finalFailure.error;
+      const rejCode = rejErr?.diagnostic?.code || 'invalid_structure';
+      let rejPara = rejErr?.diagnostic?.scope === 'paragraph' ? rejErr.diagnostic.paragraph : 0;
+      const rejSourceIds = inferReviewSourceIds(rejErr, payload, sourceIndex, finalFailure.body);
+      if (rejCode === 'quote_count' && rejPara === 0) {
+        const inferredPara = inferMissingQuoteParagraph(rejErr, payload, sourceIndex, finalFailure.body);
+        if (inferredPara >= 1) {
+          rejPara = inferredPara;
+          const nextDiag = sanitizeFamilyDiagnostic({ code: 'quote_count', scope: 'paragraph', paragraph: inferredPara });
+          if (nextDiag) rejErr.diagnostic = nextDiag;
+        }
+      }
+      rejErr.review = buildFamilyReview({
+        stage: 'final',
+        outcome: 'rejected',
+        code: rejCode,
+        paragraph: rejPara,
+        sourceIds: rejSourceIds,
+        expected,
+        actual,
+        final: 0
+      }, validIds);
+      throw rejErr;
+    }
+
+    firstError.review = buildFamilyReview({
+      stage: attemptedRecovery ? 'recovery' : 'original',
+      outcome: 'rejected',
+      code: firstCode,
+      paragraph: firstPara,
+      sourceIds: firstSourceIds,
+      expected,
+      actual,
+      final: 0
+    }, validIds);
+    throw firstError;
+  }
 }
